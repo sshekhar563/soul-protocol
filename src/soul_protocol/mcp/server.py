@@ -4,6 +4,9 @@
 #   only when the zip on disk already had it. Previously every MCP save of a
 #   zip dropped the key, so a soul saved by the MCP server could no longer sign
 #   trust-chain entries. Zips without a private key stay without one.
+# Updated: 2026-12-20 (#332 review) — only a plaintext keys/private.key counts
+#   (saving over an encrypted archive never writes a raw key), and an unreadable
+#   existing zip logs a stderr warning instead of dropping the key silently.
 # Updated: 2026-07-18 (#284) — Replaced ~12 private attribute accesses with
 #   public MemoryManager API (episodic_entries(), semantic_facts(), etc.).
 #   MCP tools no longer reach into _m._episodic or _m._graph internals.
@@ -287,15 +290,33 @@ def _get_or_create_engine(ctx: Context) -> MCPSamplingEngine:
 
 
 def _archive_has_private_key(path: Path) -> bool:
-    """True if the .soul zip at ``path`` already contains the private signing key."""
+    """True if the .soul zip at ``path`` already contains a plaintext private key.
+
+    Only ``keys/private.key`` counts. An encrypted archive stores
+    ``keys/private.key.enc``, but MCP saves never use a password, so treating
+    that as "has a key" would overwrite an encrypted archive with a plaintext
+    key. (The MCP server can't load encrypted archives anyway.)
+
+    If ``path`` exists but can't be read (corrupt zip, OS error), the key is
+    left out — the safe choice for a shared zip — and a warning goes to stderr
+    so the owner knows their key may have been dropped.
+    """
     import zipfile
 
+    if not path.exists():
+        return False
     try:
         with zipfile.ZipFile(path) as zf:
             names = set(zf.namelist())
-    except (OSError, zipfile.BadZipFile):
+    except (OSError, zipfile.BadZipFile) as e:
+        print(
+            f"soul-mcp: warning: could not read {path} to check for a private key "
+            f"({e}); saving without keys/private.key",
+            file=sys.stderr,
+            flush=True,
+        )
         return False
-    return bool({"keys/private.key", "keys/private.key.enc"} & names)
+    return "keys/private.key" in names
 
 
 async def _auto_save_one(soul: Soul, path: str, fmt: str) -> None:

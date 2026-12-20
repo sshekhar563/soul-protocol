@@ -9,7 +9,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
-- **MCP saves of `.soul` zips no longer strip the private key.** `soul_save`, shutdown auto-save and other MCP writes re-exported zips with the default `include_keys=False`, so the owner's soul lost `keys/private.key` and could no longer sign trust-chain entries. A zip now keeps the key only if it already had one; zips shared without a key stay without one. Directory souls were not affected.
+- **MCP saves over an existing keyed `.soul` zip no longer strip the private key.** The two MCP save paths, shutdown auto-save and `soul_save`, re-exported zips with the default `include_keys=False`, so the owner's soul lost `keys/private.key` and could no longer sign trust-chain entries. A save now keeps the key only if the zip already on disk at the destination has a plaintext `keys/private.key`; zips shared without a key stay without one. Still written **without** the key: a soul saved to a new `.soul` path (including one just created with `soul_birth`), and a save over an encrypted archive (which is overwritten unencrypted, so its key is not written in plaintext). If the existing zip can't be read, the key is left out and a warning is printed to stderr. `soul_export` leaves the key out by design. Directory souls are not affected.
 
 ---
 

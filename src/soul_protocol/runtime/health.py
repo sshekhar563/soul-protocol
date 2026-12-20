@@ -11,6 +11,8 @@
 #   plan_cleanup() removes "misattributed" facts: user-facts that older
 #   versions extracted from the agent's own words ("User is sorry",
 #   "User is always angry"). See runtime/memory/attribution.py.
+# Updated: 2026-12-20 (#334 review) — misattributed cleanup is opt-in, and
+#   CleanupAction.details carries the fact texts so dry runs show what goes.
 
 from __future__ import annotations
 
@@ -77,7 +79,7 @@ class HealthReport:
         if self.misattributed_count > 0:
             issues.append(
                 f"{self.misattributed_count} facts about the user taken from the "
-                "agent's own words (run cleanup to remove)"
+                "agent's own words (run cleanup --misattributed to remove)"
             )
         return issues
 
@@ -118,6 +120,9 @@ class CleanupAction:
     )
     tier: str  # "episodic" | "semantic" | "procedural" | "graph"
     item_ids: set | list = field(default_factory=set)
+    # Human-readable text of what would be removed (e.g. the fact contents),
+    # so a dry run can show *which* items go, not just how many.
+    details: list[str] = field(default_factory=list)
 
     @property
     def count(self) -> int:
@@ -152,6 +157,7 @@ class CleanupResult:
                     "action": a.action_type,
                     "tier": a.tier,
                     "count": a.count,
+                    **({"items": a.details} if a.details else {}),
                 }
                 for a in self.actions
             ],
@@ -250,13 +256,16 @@ async def plan_cleanup(
     stale_evals: bool = True,
     orphan_nodes: bool = True,
     low_importance: int = 0,
-    misattributed: bool = True,
+    misattributed: bool = False,
 ) -> list[CleanupAction]:
     """Plan cleanup actions without executing them.
 
     Returns a list of ``CleanupAction`` describing what *would* be
     removed.  The CLI renders this as a preview; the MCP returns it as
     a ``dry_run`` JSON response.
+
+    ``misattributed`` is opt-in: it deletes semantic facts, so callers must
+    ask for it explicitly.
     """
     from soul_protocol.runtime.memory.attribution import find_misattributed_facts
     from soul_protocol.runtime.memory.compression import MemoryCompressor
@@ -269,7 +278,14 @@ async def plan_cleanup(
     if misattributed:
         bad = find_misattributed_facts(mm.semantic_facts(), mm.episodic_entries())
         if bad:
-            actions.append(CleanupAction("misattributed", "semantic", {f.id for f in bad}))
+            actions.append(
+                CleanupAction(
+                    "misattributed",
+                    "semantic",
+                    {f.id for f in bad},
+                    details=[f.content for f in bad],
+                )
+            )
 
     # 1. Deduplicate
     if dedup:

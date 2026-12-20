@@ -1,6 +1,8 @@
 # tests.test_mcp.test_server — MCP server integration tests
 # Updated: 2026-03-27 — Added tests for 4 new tools: soul_forget, soul_edit_core,
 #   soul_health, soul_cleanup (v0.2.8).
+# Updated: 2026-12-20 (#334 review) — soul_cleanup misattributed is opt-in,
+#   dry run lists fact texts, backup written for SOUL_DIR dirs and in-memory souls.
 # Updated: feat/mcp-sampling-engine — soul_reflect now returns "reflected" (not "skipped")
 #   because MCPSamplingEngine is lazily wired, which activates HeuristicEngine fallback.
 #   Updated test_soul_reflect to accept both outcomes.
@@ -1046,6 +1048,92 @@ async def test_soul_cleanup_execute_writes_backup_when_source_file_exists(tmp_pa
     assert data["removed"] == data["total_removed"] == 1
     assert data["backup"] == str(soul_path.with_suffix(".soul.bak"))
     assert soul_path.with_suffix(".soul.bak").exists()
+
+
+# --- PR #334 review: misattributed cleanup is opt-in, previews, always backs up ---
+
+
+async def _legacy_soul(name: str = "LegacyBot") -> Soul:
+    """A soul holding a fact an older version took from the agent's words."""
+    from soul_protocol.runtime.types import Interaction, MemoryEntry, MemoryType
+
+    soul = await Soul.birth(name, archetype="Test Archetype", values=["curiosity"])
+    await soul.memory._episodic.add(
+        Interaction(user_input="That's wrong", agent_output="You're right, I'm sorry.")
+    )
+    await soul.memory.add(MemoryEntry(type=MemoryType.SEMANTIC, content="User is sorry"))
+    await soul.memory.add(MemoryEntry(type=MemoryType.SEMANTIC, content="User's name is Lena"))
+    return soul
+
+
+def _misattributed_action(data: dict) -> dict | None:
+    return next((a for a in data["actions"] if a["action"] == "misattributed"), None)
+
+
+async def test_soul_cleanup_misattributed_is_opt_in(tmp_path):
+    soul_path = tmp_path / "legacy.soul"
+    await (await _legacy_soul()).export(soul_path, include_keys=True)
+    with _env_context("SOUL_PATH", str(soul_path)):
+        async with Client(mcp) as client:
+            data = json.loads((await client.call_tool("soul_cleanup", {"dry_run": True})).data)
+            assert _misattributed_action(data) is None
+
+
+async def test_soul_cleanup_misattributed_dry_run_lists_facts(tmp_path):
+    soul_path = tmp_path / "legacy.soul"
+    await (await _legacy_soul()).export(soul_path, include_keys=True)
+    with _env_context("SOUL_PATH", str(soul_path)):
+        async with Client(mcp) as client:
+            result = await client.call_tool(
+                "soul_cleanup", {"dry_run": True, "misattributed": True}
+            )
+    action = _misattributed_action(json.loads(result.data))
+    assert action is not None
+    assert action["items"] == ["User is sorry"]
+
+
+async def test_soul_cleanup_backup_with_soul_dir_directory(tmp_path):
+    """SOUL_DIR + unpacked directory soul: a .bak copy is written, not null."""
+    soul_dir = tmp_path / "souls"
+    soul_dir.mkdir()
+    soul = await _legacy_soul("DirBot")
+    await soul.save_local(soul_dir / "dirbot")
+
+    with _env_context("SOUL_DIR", str(soul_dir)):
+        async with Client(mcp) as client:
+            result = await client.call_tool(
+                "soul_cleanup", {"dry_run": False, "misattributed": True}
+            )
+            data = json.loads(result.data)
+
+    assert data["status"] == "cleaned"
+    assert data["backup"] is not None
+    bak = Path(data["backup"])
+    assert bak == soul_dir / "dirbot.bak"
+    assert (bak / "soul.json").exists()
+    # The backup still holds the removed fact, so the cleanup can be undone.
+    restored = await Soul.awaken(str(bak))
+    assert "User is sorry" in [f.content for f in restored.memory.semantic_facts()]
+    # …and the next SOUL_DIR scan does not load the backup as a second soul.
+    entries = await server_module._scan_soul_dir(str(soul_dir))
+    assert [Path(p).name for _, p, _ in entries] == ["dirbot"]
+
+
+async def test_soul_cleanup_backup_for_in_memory_soul():
+    """A soul from soul_birth has no file — it is exported to ~/.soul/backups."""
+    async with Client(mcp) as client:
+        await _birth(client)
+        await client.call_tool(
+            "soul_remember", {"content": "User likes Python programming very much"}
+        )
+        await client.call_tool(
+            "soul_remember", {"content": "User likes Python programming very much"}
+        )
+        data = json.loads((await client.call_tool("soul_cleanup", {"dry_run": False})).data)
+    assert data["status"] == "cleaned"
+    assert data["backup"] is not None
+    assert Path(data["backup"]).exists()
+    assert Path(data["backup"]).parent == Path.home() / ".soul" / "backups"
 
 
 # --- v0.5.0 (#192) Memory primitive MCP tools ---

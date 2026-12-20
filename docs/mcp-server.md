@@ -6,6 +6,9 @@
      bond_issues/skill_issues keys), fixed soul_cleanup return schema (total_items vs
      removed on different branches, no total_removed/backup_path), corrected cleanup
      counting note.
+     Updated: 2026-12-20 — (#334): soul_health reports `misattributed`; soul_cleanup
+     documents `orphan_nodes` and opt-in `misattributed`, `items` in dry runs, and
+     the backup written in every load mode.
      Updated: 2026-04-30 — v0.5.0 (#203): Added soul_prune_chain MCP tool for touch-time
      chain pruning. Dry-run by default; pass apply=true to mutate the chain. Tool count: 27 → 28.
      Updated: 2026-04-29 — v0.5.0 (#142): Added soul_optimize MCP tool for the autonomous
@@ -657,13 +660,13 @@ See [soul-optimize.md](soul-optimize.md) for the concept overview and the knob m
 
 ### `soul_health`
 
-Run a health audit on the soul's memory, skills, bond, and graph. Returns per-tier memory counts, duplicate detection, orphan graph nodes, bond/skill anomalies, and low-importance memory buildup.
+Run a health audit on the soul's memory, skills, bond, and graph. Returns per-tier memory counts, duplicate detection, orphan graph nodes, bond/skill anomalies, low-importance memory buildup, and facts about the user that older versions took from the agent's own words.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `soul` | `str` | `None` | Target soul name (uses active soul if omitted) |
 
-**Returns:** JSON object with `soul`, `tiers` (episodic/semantic/procedural/total counts), `graph_nodes`, `skills`, `eval_history`, `bond_strength`, `duplicates`, `low_importance`, `stale_evals`, `orphan_nodes`, `issues` (flattened list combining bond and skill anomalies), `healthy` (boolean).
+**Returns:** JSON object with `soul`, `tiers` (episodic/semantic/procedural/total counts), `graph_nodes`, `skills`, `eval_history`, `bond_strength`, `duplicates`, `low_importance`, `stale_evals`, `orphan_nodes`, `misattributed` (count of stored user-facts that older versions extracted from the agent's own words, e.g. `User is sorry` from the agent's "I'm sorry"; remove them with `soul_cleanup(misattributed=true)`), `issues` (flattened list combining bond and skill anomalies and the misattributed count), `healthy` (boolean).
 
 ---
 
@@ -674,9 +677,13 @@ Run cleanup on the soul — deduplicate memories and remove stale evals. Dry-run
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
 | `dry_run` | `bool` | `true` | Preview what would be cleaned without changing anything |
+| `orphan_nodes` | `bool` | `false` | Also prune graph nodes no memory refers to |
+| `misattributed` | `bool` | `false` | Also remove facts about the user that older versions (before speaker attribution) extracted from the agent's own words. Opt-in because it deletes semantic facts. A fact is only flagged when the old first-person patterns ("I am…", "I hate…") reproduce it from the agent's side of a stored episode and not from the user's side, so facts saved with `soul_remember` that the agent merely repeats back are kept. |
 | `soul` | `str` | `None` | Target soul name (uses active soul if omitted) |
 
-**Returns:** JSON object with `soul`, `status` (`dry_run` / `cleaned` / `clean`), `actions` (list of `{action, tier, count}`). Dry-run returns `total_items`; cleaned returns `removed`.
+**Returns:** JSON object with `soul`, `status` (`dry_run` / `cleaned` / `clean`), `total_items`, `removed`, `backup`, and `actions` (list of `{action, tier, count}`; the `misattributed` action also has `items`, the text of every fact it would remove, so a dry run shows exactly what goes).
+
+**Backup:** before a non-dry-run cleanup changes anything, a backup is written and its path returned in `backup`: `<path>.bak` for a `.soul` file, a `<dir>.bak/` copy for an unpacked soul directory (`SOUL_PATH` or `SOUL_DIR`; `.bak` entries are skipped when scanning `SOUL_DIR`), or an export to `~/.soul/backups/<name>-<timestamp>.soul` for a soul with no file on disk (e.g. from `soul_birth`).
 
 **Note:** The cleaned-branch counter increments unconditionally (`removed += 1`) for each scheduled removal — it does not inspect the per-tier remove method's return value, so the count may overstate actual deletions if an entry was already removed between plan and execute.
 

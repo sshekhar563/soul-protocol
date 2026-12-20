@@ -7,6 +7,9 @@
 #   later sessions. Covers: heuristic extraction, entity relations, the
 #   storage-time guard for LLM/custom extractors, multi-participant roles,
 #   transient states, legacy-soul cleanup, and provenance round-trip.
+# Updated: 2026-12-20 (#334 review) — remembered facts survive cleanup,
+#   cleanup is opt-in and lists fact texts, declared-user paraphrases are kept
+#   as unverified, function words / product names are stored, linear audit.
 
 from __future__ import annotations
 
@@ -16,7 +19,10 @@ import pytest
 
 from soul_protocol.runtime.health import audit_health, execute_cleanup, plan_cleanup
 from soul_protocol.runtime.memory.attribution import (
+    ATTRIBUTION_KEY,
+    ATTRIBUTION_UNVERIFIED,
     SPEAKER_KEY,
+    UNVERIFIED_CONFIDENCE,
     evidence_speaker,
     filter_misattributed_facts,
     find_misattributed_facts,
@@ -340,7 +346,7 @@ async def _legacy_soul() -> tuple[Soul, dict[str, str]]:
         await mm._episodic.add(Interaction(user_input=user_input, agent_output=agent_output))
     ids = {}
     for content in [
-        "User dislikes water",
+        "User dislikes water and I",  # verbatim old-extractor output
         "User is always angry",
         "User is sorry",
         "User's name is Lena",
@@ -355,7 +361,7 @@ async def test_find_misattributed_legacy_facts():
     soul, ids = await _legacy_soul()
     flagged = find_misattributed_facts(soul.memory.semantic_facts(), soul.memory.episodic_entries())
     assert {f.content for f in flagged} == {
-        "User dislikes water",
+        "User dislikes water and I",
         "User is always angry",
         "User is sorry",
     }
@@ -402,3 +408,160 @@ async def test_cleanup_can_be_disabled():
 def test_trailing_emoticons_not_stored(manager, user_input, expected):
     facts = manager.extract_facts(Interaction(user_input=user_input, agent_output=""))
     assert expected in _user_facts(facts)
+
+
+# ---------------------------------------------------------------------------
+# PR #334 review follow-ups
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("user_input", "expected"),
+    [
+        ("I use Windows XP", "User uses Windows XP"),
+        ("I love my BMW X3", "User prefers my BMW X3"),
+        ("I'm trying to fix the login bug :D", "User is trying to fix the login bug"),
+    ],
+)
+def test_emoticon_trim_keeps_product_names(manager, user_input, expected):
+    """Letters/digits are never emoticon eyes; ':D' is still trimmed.
+
+    The ':D' case fails without _TRAILING_EMOTICON_RE (it'd be stored as
+    "... bug :D"), so it pins the regex itself.
+    """
+    facts = manager.extract_facts(Interaction(user_input=user_input, agent_output=""))
+    assert expected in _user_facts(facts)
+
+
+@pytest.mark.parametrize(
+    ("user_input", "expected"),
+    [
+        ("I'm the CTO of Acme", "User is the CTO of Acme"),
+        ("I'm in finance", "User is in finance"),
+        ("I'm on the infra team", "User is on the infra team"),
+        ("I'm at Google", "User is at Google"),
+        ("I'm not a developer", "User is not a developer"),
+        ("I'm still a student", "User is still a student"),
+        ("I'm really allergic to peanuts", "User is really allergic to peanuts"),
+    ],
+)
+def test_function_words_are_not_transient_states(manager, user_input, expected):
+    facts = manager.extract_facts(Interaction(user_input=user_input, agent_output=""))
+    assert expected in _user_facts(facts)
+
+
+@pytest.mark.parametrize(
+    "user_input",
+    [
+        "I'm sorry",
+        "I'm so frustrated",
+        "I'm not sure",
+        "I'm really tired today",
+        "I'm kind of confused",
+        "I'm going to bed",
+    ],
+)
+def test_moods_and_filler_are_still_transient(manager, user_input):
+    facts = manager.extract_facts(Interaction(user_input=user_input, agent_output=""))
+    assert not any(f.startswith("User is ") for f in _user_facts(facts)), _user_facts(facts)
+
+
+def test_guard_keeps_declared_user_paraphrase_at_lower_confidence():
+    """speaker="user" + wording only in the agent turn → kept, but unverified."""
+    interaction = Interaction(
+        user_input="I don't eat meat",
+        agent_output="As a vegetarian you'll like the lentil curry.",
+    )
+    kept, dropped = filter_misattributed_facts(
+        [_fact("User is vegetarian", speaker="user")], interaction
+    )
+    assert dropped == []
+    assert kept[0].metadata[SPEAKER_KEY] == "user"
+    assert kept[0].metadata[ATTRIBUTION_KEY] == ATTRIBUTION_UNVERIFIED
+    assert kept[0].confidence <= UNVERIFIED_CONFIDENCE
+
+
+def test_guard_still_drops_undeclared_agent_only_facts():
+    """The same paraphrase with no speaker label is still dropped."""
+    interaction = Interaction(
+        user_input="I don't eat meat",
+        agent_output="As a vegetarian you'll like the lentil curry.",
+    )
+    kept, dropped = filter_misattributed_facts([_fact("User is vegetarian")], interaction)
+    assert kept == [] and len(dropped) == 1
+
+
+def test_guard_verbatim_user_fact_is_fully_trusted():
+    interaction = Interaction(user_input="I'm a vegetarian", agent_output="Noted!")
+    kept, _ = filter_misattributed_facts(
+        [_fact("User is a vegetarian", speaker="user")], interaction
+    )
+    assert ATTRIBUTION_KEY not in kept[0].metadata
+    assert kept[0].confidence == 1.0
+
+
+async def test_cleanup_keeps_remembered_facts_the_agent_repeats():
+    """remember() facts have no speaker stamp and no user turn; the agent
+    reading them back ("Your name is Lena") must not make them look agent-made.
+    """
+    soul = await Soul.birth(name="Aria")
+    for content in [
+        "User's name is Lena",
+        "User is a vegetarian",
+        "User works at Acme",
+    ]:
+        await soul.memory.add(MemoryEntry(type=MemoryType.SEMANTIC, content=content))
+    await soul.memory._episodic.add(
+        Interaction(
+            user_input="What do you remember about me?",
+            agent_output=(
+                "Your name is Lena, you're a vegetarian, and you work at Acme. "
+                "Lena is a vegetarian who works at Acme."
+            ),
+        )
+    )
+    flagged = find_misattributed_facts(soul.memory.semantic_facts(), soul.memory.episodic_entries())
+    assert flagged == []
+    actions = await plan_cleanup(
+        soul, dedup=False, stale_evals=False, orphan_nodes=False, misattributed=True
+    )
+    assert actions == []
+
+
+async def test_cleanup_misattributed_is_opt_in():
+    soul, _ = await _legacy_soul()
+    actions = await plan_cleanup(soul, dedup=False, stale_evals=False, orphan_nodes=False)
+    assert actions == []
+    # …but the health audit still reports them.
+    assert (await audit_health(soul)).misattributed_count == 3
+
+
+async def test_cleanup_plan_lists_fact_texts():
+    soul, _ = await _legacy_soul()
+    actions = await plan_cleanup(
+        soul, dedup=False, stale_evals=False, orphan_nodes=False, misattributed=True
+    )
+    assert sorted(actions[0].details) == sorted(
+        ["User dislikes water and I", "User is always angry", "User is sorry"]
+    )
+
+
+def test_find_misattributed_scales_linearly():
+    """5,000 facts × 5,000 episodes must not be a pairwise scan."""
+    import time
+
+    facts = [
+        MemoryEntry(type=MemoryType.SEMANTIC, content=f"User prefers tool{i} for project{i}")
+        for i in range(5000)
+    ]
+    episodes = [
+        MemoryEntry(
+            type=MemoryType.EPISODIC,
+            content=f"User: tell me about thing{i}\nAgent: I love helper{i} and I'm sorry",
+        )
+        for i in range(5000)
+    ]
+    start = time.perf_counter()
+    flagged = find_misattributed_facts(facts, episodes)
+    assert time.perf_counter() - start < 3.0
+    assert flagged == []

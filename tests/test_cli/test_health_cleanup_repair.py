@@ -3,6 +3,8 @@
 #   and repair_cmd (--reset-energy) added in the v0.2.7 maintenance commands batch.
 # Updated: feat/0.3.2-backup-safety-net (#148) — cleanup now requires --apply to
 #   execute; dry-run is the default. Existing --auto tests are paired with --apply.
+# Updated: 2026-12-20 (#334 review) — cleanup --misattributed is opt-in, backs
+#   up first, and the preview ends with "...and N more" past 10 facts.
 
 from __future__ import annotations
 
@@ -401,3 +403,72 @@ class TestRepairRebuildGraph:
         result2 = runner.invoke(cli, ["status", soul_path])
         assert result2.exit_code == 0, result2.output
         assert "PersistGraphBot" in result2.output
+
+
+# ---------------------------------------------------------------------------
+# soul cleanup --misattributed (PR #334 review)
+# ---------------------------------------------------------------------------
+
+
+def _legacy_soul_file(tmp_path, n_bad_facts: int = 1) -> str:
+    """A .soul file holding facts an older version took from the agent's words."""
+    import asyncio
+
+    return asyncio.run(_build_legacy_soul_file(tmp_path, n_bad_facts))
+
+
+def _semantic_contents(path: str) -> list[str]:
+    import asyncio
+
+    async def _load():
+        return [f.content for f in (await Soul.awaken(path)).memory.semantic_facts()]
+
+    return asyncio.run(_load())
+
+
+async def _build_legacy_soul_file(tmp_path, n_bad_facts: int) -> str:
+    from soul_protocol.runtime.types import Interaction, MemoryEntry, MemoryType
+
+    soul = await Soul.birth("LegacyBot", archetype="Test Archetype", values=["curiosity"])
+    mm = soul.memory
+    for i in range(n_bad_facts):
+        await mm._episodic.add(
+            Interaction(user_input="tell me a joke", agent_output=f"I hate topic{i} so much")
+        )
+        await mm.add(
+            MemoryEntry(type=MemoryType.SEMANTIC, content=f"User dislikes topic{i} so much")
+        )
+    await mm.add(MemoryEntry(type=MemoryType.SEMANTIC, content="User's name is Lena"))
+    path = str(tmp_path / "legacy.soul")
+    await soul.export(path, include_keys=True)
+    return path
+
+
+class TestCleanupMisattributed:
+    """Removing agent-derived user facts is opt-in and previews every fact."""
+
+    def test_not_removed_without_flag(self, tmp_path):
+        path = _legacy_soul_file(tmp_path)
+        result = CliRunner().invoke(cli, ["cleanup", "--apply", "--auto", path])
+        assert result.exit_code == 0, result.output
+        assert "User dislikes topic0 so much" in _semantic_contents(path)
+
+    def test_removed_with_flag_and_backed_up(self, tmp_path):
+        path = _legacy_soul_file(tmp_path)
+        result = CliRunner().invoke(cli, ["cleanup", "--apply", "--auto", "--misattributed", path])
+        assert result.exit_code == 0, result.output
+        contents = _semantic_contents(path)
+        assert "User dislikes topic0 so much" not in contents
+        assert "User's name is Lena" in contents
+        from pathlib import Path
+
+        assert Path(path + ".bak").exists()
+
+    def test_preview_says_and_n_more(self, tmp_path):
+        path = _legacy_soul_file(tmp_path, n_bad_facts=13)
+        result = CliRunner().invoke(
+            cli, ["cleanup", "--misattributed", "--no-dedup", "--no-orphan-nodes", path]
+        )
+        assert result.exit_code == 0, result.output
+        assert "Remove 13 facts" in result.output
+        assert "...and 3 more" in result.output

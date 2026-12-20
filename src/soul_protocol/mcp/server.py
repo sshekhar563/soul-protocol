@@ -61,6 +61,7 @@ import json
 import os
 import sys
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -299,6 +300,9 @@ async def _scan_soul_dir(directory: str) -> list[tuple[Soul, str, str]]:
         return entries
 
     for item in sorted(d.iterdir()):
+        if item.name.endswith(".bak"):
+            # Cleanup backups (<soul>.bak/) are copies, not extra souls.
+            continue
         try:
             if item.is_dir() and (item / "soul.json").exists():
                 soul = await Soul.awaken(str(item))
@@ -1562,20 +1566,23 @@ async def soul_health(
 async def soul_cleanup(
     dry_run: bool = True,
     orphan_nodes: bool = False,
-    misattributed: bool = True,
+    misattributed: bool = False,
     soul: str | None = None,
 ) -> str:
     """Run cleanup on the soul — deduplicate memories and remove stale evals.
 
-    Identifies near-duplicate memories (>80% overlap) across all tiers,
-    removes stale evaluation procedural entries, and removes facts about the
-    user that were extracted from the agent's own words by older versions.
-    Use dry_run=true (default) to preview what would be cleaned.
+    Identifies near-duplicate memories (>80% overlap) across all tiers and
+    removes stale evaluation procedural entries. With misattributed=true it
+    also removes facts about the user that older versions extracted from the
+    agent's own words. Use dry_run=true (default) to preview what would be
+    cleaned; the preview lists the text of each misattributed fact under
+    ``actions[].items``. A backup is written before any destructive change.
 
     Args:
         dry_run: If true, report what would be cleaned without changing anything
         orphan_nodes: If true, also prune orphan graph nodes (default false)
-        misattributed: If true, remove user-facts taken from agent turns (default true)
+        misattributed: If true, remove user-facts taken from agent turns
+            (default false — opt-in, since it deletes semantic facts)
         soul: Target soul name (uses active soul if omitted)
     """
 
@@ -1590,19 +1597,9 @@ async def soul_cleanup(
     if dry_run or not actions:
         return json.dumps(result.to_dict())
 
-    # Back up before destructive writes (mirrors CLI safety backup)
-    backup_path = None
-    soul_path = getattr(s, "_source_path", None) or os.environ.get("SOUL_PATH")
-    if soul_path:
-        from pathlib import Path
-
-        from ..runtime.backup import backup_soul_file
-
-        p = Path(soul_path)
-        if p.exists():
-            bak = backup_soul_file(str(p))
-            if bak is not None:
-                backup_path = str(bak)
+    # Back up before destructive writes, in every load mode (SOUL_PATH file
+    # or directory, SOUL_DIR, or an in-memory soul from soul_birth).
+    backup_path = await _backup_before_cleanup(s)
 
     # Execute cleanup
     removed = await execute_cleanup(s, actions)
@@ -1610,8 +1607,33 @@ async def soul_cleanup(
     result.total_removed = removed
     result.backup_path = backup_path
 
-    _registry.mark_modified(soul)
+    _registry.mark_modified(s.name)
     return json.dumps(result.to_dict())
+
+
+async def _backup_before_cleanup(s: Soul) -> str | None:
+    """Write a backup of ``s`` before cleanup mutates it. Returns its path.
+
+    Uses the soul's registered on-disk path (SOUL_PATH / SOUL_DIR), copying
+    the ``.soul`` file or the unpacked directory. A soul with no file on disk
+    is exported to ``~/.soul/backups/`` instead.
+    """
+    from ..runtime.backup import backup_soul_path
+
+    key = s.name.lower()
+    soul_path = _registry._paths.get(key) or os.environ.get("SOUL_PATH")
+    if soul_path and Path(soul_path).exists():
+        bak = backup_soul_path(soul_path)
+        if bak is not None:
+            return str(bak)
+
+    backup_dir = Path.home() / ".soul" / "backups"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    safe_name = "".join(c if c.isalnum() or c in "-_" else "_" for c in s.name)
+    bak = backup_dir / f"{safe_name}-{stamp}.soul"
+    await s.export(str(bak), include_keys=True)
+    return str(bak)
 
 
 # --- Context Tools (LCM — Lossless Context Management) ---

@@ -3599,8 +3599,11 @@ def health_cmd(path):
 )
 @click.option(
     "--misattributed/--no-misattributed",
-    default=True,
-    help="Remove facts about the user that were taken from the agent's own words.",
+    default=False,
+    help=(
+        "Also remove facts about the user that older versions took from the "
+        "agent's own words. Off by default (opt-in) because it deletes facts."
+    ),
 )
 def cleanup_cmd(
     path,
@@ -3614,12 +3617,13 @@ def cleanup_cmd(
     misattributed,
 ):
     """Clean up a soul — remove duplicates, stale evals, orphan nodes,
-    and facts about the user that came from the agent's own words.
+    and (with --misattributed) facts about the user that older versions
+    took from the agent's own words.
 
     Dry-run by default — shows the plan without touching the soul. Pass
     --apply to actually execute. Before any destructive write, a
-    side-by-side .soul.bak backup is created so an accidental cleanup
-    is recoverable.
+    side-by-side backup (<path>.bak, file or directory) is created so an
+    accidental cleanup is recoverable.
     """
 
     async def _cleanup():
@@ -3662,10 +3666,11 @@ def cleanup_cmd(
                     f"  [yellow]Remove {count} facts about the user that came from "
                     "the agent's own words[/]"
                 )
-                semantic_by_id = {m.id: m for m in soul.memory.semantic_facts()}
-                for mid in list(action.item_ids)[:10]:
-                    if mid in semantic_by_id:
-                        console.print(f"    - {semantic_by_id[mid].content}")
+                shown = action.details[:10]
+                for content in shown:
+                    console.print(f"    - {content}")
+                if len(action.details) > len(shown):
+                    console.print(f"    [dim]...and {len(action.details) - len(shown)} more[/]")
 
         console.print(f"\n  [bold]Total: {total_removals} items to remove[/]")
 
@@ -3684,9 +3689,9 @@ def cleanup_cmd(
 
         # Back up before the destructive save so an accidental cleanup
         # is recoverable via `cp <path>.bak <path>`.
-        from soul_protocol.runtime.backup import backup_soul_file
+        from soul_protocol.runtime.backup import backup_soul_path
 
-        bak = backup_soul_file(path)
+        bak = backup_soul_path(path)
 
         # Execute
         removed = await execute_cleanup(soul, actions)

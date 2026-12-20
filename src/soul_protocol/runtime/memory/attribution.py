@@ -13,6 +13,11 @@
 #       in MemoryManager.observe(), so a fact about the user can only be
 #       stored when the evidence for it came from the user's own turn.
 #     - find_misattributed_facts() audits facts already stored in older souls.
+# Updated: 2026-12-20 (#334 review) — find_misattributed_facts() only flags a
+#   legacy fact the old first-person patterns reproduce from an agent turn (so
+#   remembered facts the agent repeats back are kept), via set lookups instead
+#   of a facts × turns scan. The guard keeps speaker="user" paraphrases at
+#   confidence <= 0.5 tagged attribution="unverified" instead of dropping them.
 
 from __future__ import annotations
 
@@ -124,18 +129,38 @@ def evidence_speaker(content: str, interaction: Interaction) -> str | None:
     return SPEAKER_USER
 
 
+# Metadata marker + confidence cap for user-facts the extractor attributed to
+# the user but whose wording only appears in the agent's turn.
+ATTRIBUTION_KEY = "attribution"
+ATTRIBUTION_UNVERIFIED = "unverified"
+UNVERIFIED_CONFIDENCE = 0.5
+
+
 def filter_misattributed_facts(
     facts: Iterable[MemoryEntry],
     interaction: Interaction,
 ) -> tuple[list[MemoryEntry], list[MemoryEntry]]:
     """Drop facts about the user that the user never said.
 
-    A fact whose subject is the user is rejected when either:
-      1. the extractor declared it came from a non-user speaker
-         (``metadata["speaker"]`` is set and is not ``"user"``), or
-      2. its content words appear only in non-user turns — e.g. the agent
-         said "I'm always angry" during role-play and an extractor turned
-         that into "User is always angry".
+    For a fact whose subject is the user:
+
+      1. **Declared non-user speaker** (``metadata["speaker"]`` set and not
+         ``"user"``/``"human"``) → dropped.
+      2. **No declared speaker, wording only in non-user turns** → dropped.
+         E.g. the agent said "I'm always angry" during role-play and an
+         extractor with no speaker labels turned that into
+         "User is always angry".
+      3. **Declared ``speaker="user"``, wording only in non-user turns** →
+         *kept at lower confidence*, not dropped. Paraphrases are normal for
+         LLM extractors: the user says "I don't eat meat", the agent says
+         "as a vegetarian…", and ``User is vegetarian`` is a true fact. The
+         same happens when the user only confirms ("yes, that's right") or
+         writes in another language than the agent. The trade-off: an LLM
+         that confuses the agent's words for the user's may also label them
+         ``user``, so these facts can't be fully trusted either. They are
+         stored with ``confidence`` capped at ``UNVERIFIED_CONFIDENCE`` and
+         ``metadata["attribution"] = "unverified"`` so recall consumers and
+         audits can tell them apart from facts the user stated verbatim.
 
     Facts not about the user (recommendations, comparisons, general
     knowledge) pass through. Every kept fact gets ``metadata["speaker"]``
@@ -155,13 +180,17 @@ def filter_misattributed_facts(
             continue
 
         declared = fact.metadata.get(SPEAKER_KEY)
-        if declared is not None and str(declared).lower() not in USER_ROLES:
+        declared_user = declared is not None and str(declared).lower() in USER_ROLES
+        if declared is not None and not declared_user:
             dropped.append(fact)
             continue
 
         if has_other_speakers and evidence_speaker(fact.content, interaction) == SPEAKER_AGENT:
-            dropped.append(fact)
-            continue
+            if not declared_user:
+                dropped.append(fact)
+                continue
+            fact.confidence = min(fact.confidence, UNVERIFIED_CONFIDENCE)
+            fact.metadata[ATTRIBUTION_KEY] = ATTRIBUTION_UNVERIFIED
 
         fact.metadata[SPEAKER_KEY] = SPEAKER_USER
         kept.append(fact)
@@ -186,32 +215,63 @@ def parse_episode(content: str) -> Interaction | None:
     return Interaction(user_input=m.group("user"), agent_output=m.group("agent"))
 
 
+def _fact_key(content: str) -> tuple[str, ...]:
+    """Normalised word sequence of a fact, ignoring case and punctuation."""
+    return tuple(re.findall(r"[a-z0-9]+", content.lower()))
+
+
+def _legacy_first_person_facts(text: str) -> set[tuple[str, ...]]:
+    """Facts the pre-attribution extractor would have produced from ``text``.
+
+    Runs the first-person user patterns ("I am…", "I hate…") over ``text``
+    *including* passing states ("User is sorry"), which older versions
+    stored. Lazy import: manager imports this module.
+    """
+    from soul_protocol.runtime.memory.manager import USER_FACT_PATTERNS, MemoryManager
+
+    return {
+        _fact_key(content)
+        for content, _ in MemoryManager._match_fact_patterns(
+            USER_FACT_PATTERNS, text, skip_transient=False
+        )
+    }
+
+
 def find_misattributed_facts(
     semantic_facts: Iterable[MemoryEntry],
     episodic_entries: Iterable[MemoryEntry],
 ) -> list[MemoryEntry]:
-    """Find stored user-facts that were taken from the agent's words.
+    """Find stored user-facts that older versions took from the agent's words.
 
     Older versions (before speaker attribution) stored facts with no speaker
-    metadata, so provenance is re-derived from episodic history. The legacy
-    heuristic extractor copied phrases verbatim, so a genuine user-fact has
-    every content word inside a single user turn. A legacy user-fact is
-    flagged when no user turn contains all of its content words but some
-    agent turn does.
+    metadata, so provenance has to be re-derived from episodic history. The
+    rule is deliberately narrow — it reproduces the bug rather than guessing:
+
+      A legacy user-fact (no ``speaker`` stamp) is flagged only when the old
+      first-person patterns, run over the *agent's* side of a stored
+      episode, produce exactly that fact, and running them over the user's
+      side of any episode does not.
+
+    So "I'm sorry" / "I hate water" said by the agent are flagged, while a
+    fact saved with ``remember("User's name is Lena")`` that the agent later
+    repeats back ("Your name is Lena") is left alone — "Your name is…" never
+    matches a first-person pattern.
 
     Facts stamped with a non-user speaker are flagged; facts stamped
-    ``speaker=user`` by the new pipeline are trusted. Facts that no single
-    turn fully explains (e.g. LLM paraphrases) are left alone — we only
-    remove what we can attribute with confidence.
+    ``speaker=user`` by the new pipeline are trusted.
+
+    Cost is linear: each episode is pattern-matched once into a set of fact
+    keys, and each fact is a single set lookup.
     """
-    user_turns: list[set[str]] = []
-    agent_turns: list[set[str]] = []
+    from_agent: set[tuple[str, ...]] = set()
+    from_user: set[tuple[str, ...]] = set()
     for entry in episodic_entries:
         interaction = parse_episode(entry.content)
         if interaction is None:
             continue
-        user_turns.append(_evidence_tokens(user_text(interaction)))
-        agent_turns.append(_evidence_tokens(non_user_text(interaction)))
+        from_agent |= _legacy_first_person_facts(non_user_text(interaction))
+        from_user |= _legacy_first_person_facts(user_text(interaction))
+    suspicious = from_agent - from_user
 
     flagged: list[MemoryEntry] = []
     for fact in semantic_facts:
@@ -222,11 +282,6 @@ def find_misattributed_facts(
             if str(speaker).lower() not in USER_ROLES:
                 flagged.append(fact)
             continue
-        tokens = _evidence_tokens(fact.content)
-        if not tokens:
-            continue
-        said_by_user = any(tokens <= turn for turn in user_turns)
-        said_by_agent = any(tokens <= turn for turn in agent_turns)
-        if said_by_agent and not said_by_user:
+        if suspicious and _fact_key(fact.content) in suspicious:
             flagged.append(fact)
     return flagged

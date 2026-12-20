@@ -12,6 +12,10 @@
 #   "User is …" facts. Entity first-person relations ("I use X") likewise
 #   only come from the user's turn. Leading word boundaries added so "Hi am"
 #   or "taxi I" can't trigger first-person patterns.
+# Updated: 2026-12-20 (#334 review) — _TRANSIENT_STATE_WORDS keeps only moods
+#   and filler; intensifiers ("so", "not", "really") are skipped via
+#   _STATE_MODIFIERS, so "I'm the CTO of Acme" / "I'm not a developer" are
+#   stored again. Emoticon eyes are punctuation only ("Windows XP" stays).
 # Updated: 2026-07-18 (#284) — Added public tier access API: episodic_entries(),
 #   semantic_facts(), procedural_entries(), social_entries(), graph_entities(),
 #   graph_edges(), clear_graph(), rebuild_graph(), custom_layer_entries().
@@ -346,19 +350,46 @@ FACT_PATTERNS: list[tuple[re.Pattern[str], int, str]] = (
 # "I'm <state>" describes how the user feels right now, not who they are.
 # Storing "User is sorry" / "User is so frustrated" as a permanent fact makes
 # the agent treat the user as permanently upset in later sessions.
+# Only moods and conversational filler belong here — never function words, or
+# "I'm the CTO of Acme" / "I'm in finance" / "I'm at Google" stop producing
+# facts. Intensifiers are handled by _STATE_MODIFIERS below.
 _TRANSIENT_STATE_WORDS: frozenset[str] = frozenset(
     {
-        "sorry", "not", "so", "just", "glad", "happy", "sure", "unsure",
-        "afraid", "going", "gonna", "back", "here", "there", "done", "fine",
-        "ok", "okay", "still", "also", "really", "very", "too", "kinda",
+        # moods / feelings
+        "sorry", "glad", "happy", "sure", "unsure", "afraid",
         "confused", "frustrated", "angry", "annoyed", "upset", "mad", "sad",
         "tired", "exhausted", "stressed", "worried", "bored", "stuck",
-        "thinking", "wondering", "curious", "excited", "lost",
-        "always", "never", "about", "getting", "having", "looking", "trying",
-        "pretty", "quite", "kind", "sort", "busy", "late", "ready", "new",
-        "on", "in", "at", "with", "the", "that", "this", "it", "all",
+        "curious", "excited", "lost", "busy", "ready", "fine", "ok", "okay",
+        # filler ("I'm going to…", "I'm back", "I'm done", "I'm thinking…")
+        "going", "gonna", "back", "here", "there", "done",
+        "thinking", "wondering", "trying", "looking", "getting", "having",
     }
 )  # fmt: skip
+
+# Words that only modify the state that follows them ("I'm so frustrated",
+# "I'm not sure", "I'm really tired"). They are skipped before checking
+# _TRANSIENT_STATE_WORDS, so "I'm not a developer", "I'm still a student"
+# and "I'm really allergic to peanuts" are still stored.
+_STATE_MODIFIERS: frozenset[str] = frozenset(
+    {
+        "so", "just", "not", "still", "also", "really", "very", "too",
+        "pretty", "quite", "kinda", "kind", "sort", "of", "always", "never",
+        "a", "bit", "little", "super", "totally", "honestly",
+    }
+)  # fmt: skip
+
+
+def _is_transient_state(captured: str) -> bool:
+    """True when an "I'm <captured>" phrase is a passing mood, not a trait."""
+    words = captured.lower().split()
+    i = 0
+    while i < len(words) and words[i] in _STATE_MODIFIERS:
+        i += 1
+    if i == len(words):
+        # Only modifiers ("I'm not", "I'm so") — nothing worth storing.
+        return True
+    return words[i] in _TRANSIENT_STATE_WORDS
+
 
 # ---------------------------------------------------------------------------
 # Heuristic-type → typed-ontology translation (#190).
@@ -628,9 +659,11 @@ _FACT_PREFIXES: list[str] = [
 
 
 # A trailing emoticon/emoji standing as its own word: " :)", " ;-P", " <3", " 😄".
-# Requires leading whitespace so code like "parse()" is never touched.
+# Requires leading whitespace so code like "parse()" is never touched. Eyes are
+# punctuation only (":", ";", "=") \u2014 letters/digits like x, X, 8 would eat
+# product names such as "Windows XP" or "BMW X3".
 _TRAILING_EMOTICON_RE = re.compile(
-    r"\s+(?:[:;=xX8][-'o^]?[)(\]\[dDpP/\\|*3]+|<3|\^_?\^|[\U0001F300-\U0001FAFF\u2600-\u27BF]+)\s*$"
+    r"\s+(?:[:;=][-'o^]?[)(\]\[dDpP/\\|*3]+|<3|\^_?\^|[\U0001F300-\U0001FAFF\u2600-\u27BF]+)\s*$"
 )
 
 
@@ -2077,18 +2110,24 @@ class MemoryManager:
 
     @staticmethod
     def _match_fact_patterns(
-        patterns: list[tuple[re.Pattern[str], int, str]], text: str
+        patterns: list[tuple[re.Pattern[str], int, str]],
+        text: str,
+        *,
+        skip_transient: bool = True,
     ) -> list[tuple[str, int]]:
-        """Apply fact patterns to ``text``; return (content, importance) pairs."""
+        """Apply fact patterns to ``text``; return (content, importance) pairs.
+
+        ``skip_transient=False`` keeps passing states ("User is sorry"); the
+        cleanup audit uses it to reproduce what older versions extracted.
+        """
         results: list[tuple[str, int]] = []
         for pattern, importance, template in patterns:
             for match in pattern.finditer(text):
                 groups = [_clean_captured(g) for g in match.groups()]
                 if not all(groups):
                     continue
-                if template == "User is {0}":
-                    first_word = groups[0].split()[0].lower()
-                    if first_word in _TRANSIENT_STATE_WORDS:
+                if skip_transient and template == "User is {0}":
+                    if _is_transient_state(groups[0]):
                         continue
                 results.append((template.format(*groups), importance))
         return results

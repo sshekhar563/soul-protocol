@@ -4,7 +4,8 @@
      Original content: CognitiveEngine protocol, LLM integration examples (Claude,
      OpenAI, Ollama, Gemini), the 6 cognitive tasks and their prompt templates,
      fallback chain, SearchStrategy protocol, HeuristicEngine internals,
-     and CognitiveProcessor orchestration. -->
+     and CognitiveProcessor orchestration.
+     Updated: 2026-12-20 (#334) — fact extraction JSON includes "speaker". -->
 
 # CognitiveEngine Guide
 
@@ -163,12 +164,18 @@ The engine extracts notable facts about the user from the conversation.
 
 ```json
 [
-    {"content": "User is a backend developer", "importance": 7},
-    {"content": "User prefers FastAPI over Django", "importance": 6}
+    {"content": "User is a backend developer", "importance": 7, "speaker": "user"},
+    {"content": "User prefers FastAPI over Django", "importance": 6, "speaker": "user"}
 ]
 ```
 
 Returns an empty array `[]` if no notable facts are present. Importance is 1-10.
+
+`speaker` is who said the words the fact is based on: `"user"` or `"agent"`. It is stored as `metadata["speaker"]`, and every fact passes through `filter_misattributed_facts()` before storage:
+
+- A fact about the user with `speaker` other than `"user"` is dropped: the agent's own words ("I'm sorry", role-play) are never facts about the user.
+- A fact about the user with no `speaker`, whose words appear only in the agent's turn, is dropped.
+- A fact about the user with `speaker: "user"` whose words appear only in the agent's turn (a paraphrase, e.g. user "I don't eat meat" → agent "as a vegetarian…" → `User is vegetarian`) is kept, but with `confidence` capped at 0.5 and `metadata["attribution"] = "unverified"`.
 
 ### 4. Entity Extraction
 

@@ -2,6 +2,8 @@
 # Created: feat/0.3.2-backup-safety-net — Writes <path>.bak before destructive
 #   writes in cleanup/forget/etc., so a single "soul cleanup --auto" can't
 #   silently wipe memory with no undo. Fixes #148.
+# Updated: 2026-12-20 (#334 review) — backup_soul_path() also covers unpacked
+#   soul directories, so cleanup writes a backup in every load mode.
 
 from __future__ import annotations
 
@@ -27,4 +29,25 @@ def backup_soul_file(path: str | Path) -> Path | None:
         return None
     bak = src.with_suffix(src.suffix + ".bak")
     shutil.copy2(src, bak)
+    return bak
+
+
+def backup_soul_path(path: str | Path) -> Path | None:
+    """Back up a soul before a destructive write, whatever its on-disk form.
+
+    - ``.soul`` archive → ``<path>.bak`` (same as :func:`backup_soul_file`).
+    - Unpacked soul directory → ``<dir>.bak/`` (a full copy; any previous
+      ``.bak`` directory is replaced, keeping exactly one generation).
+
+    Returns the backup path, or ``None`` if ``path`` does not exist.
+    """
+    src = Path(path)
+    if not src.exists():
+        return None
+    if not src.is_dir():
+        return backup_soul_file(src)
+    bak = src.with_name(src.name + ".bak")
+    if bak.exists():
+        shutil.rmtree(bak)
+    shutil.copytree(src, bak)
     return bak

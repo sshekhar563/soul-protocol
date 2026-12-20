@@ -11,6 +11,9 @@
 # Updated: 2026-11-25 (#326 review) — Uses soul.consent (ConsentManager);
 #   `log --verify` also reports pruned lines and folded denials. Docs note that a
 #   .soul file exported without its private key cannot grant or serve passes.
+# Updated: 2026-12-20 (#326 second review) — revoke says plainly that it only
+#   reaches processes that load the soul afterwards; list takes status from
+#   the manager (signed revokes win); log --verify reports unsigned lines.
 
 from __future__ import annotations
 
@@ -148,8 +151,10 @@ def consent_list(path, use_password, include_inactive, app_id, as_json):
 
     async def _list():
         soul = await _load(path, password)
+        # Status comes from the manager, so a pass revoked on the signed chain
+        # shows as revoked even if revoked_at was edited out of the file.
         views = [
-            p.public_view()
+            soul.consent.public_view(p)
             for p in soul.consent.passes(include_inactive=include_inactive, app_id=app_id)
         ]
         if as_json:
@@ -191,7 +196,14 @@ def consent_list(path, use_password, include_inactive, app_id, as_json):
 @click.option("--reason", default="", help="Optional reason, kept in the access log.")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Emit machine-readable JSON.")
 def consent_revoke(path, use_password, pass_id, reason, as_json):
-    """Revoke a consent pass. The app's next request is refused."""
+    """Revoke a consent pass.
+
+    Takes effect for every process that loads the soul after this command.
+    A process that already has the soul loaded (a running server, another
+    script) keeps its own copy until it reloads, and saving that copy
+    writes the pass back as active. Stop or reload it, and keep one writer
+    per soul at a time.
+    """
     from soul_protocol.runtime.exceptions import ConsentError
 
     password = _password(use_password)
@@ -210,7 +222,12 @@ def consent_revoke(path, use_password, pass_id, reason, as_json):
             return
         console.print(
             f"[green]Revoked[/green] {view['id']} ([bold]{escape(view['app_id'])}[/bold]). "
-            "Its next request will be refused."
+            "Processes that load the soul from now on will refuse it."
+        )
+        console.print(
+            "[yellow]A process that already has this soul loaded (for example a running "
+            "server) keeps serving the pass until it reloads, and its next save would "
+            "undo this revoke. Restart or reload it.[/yellow]"
         )
 
     asyncio.run(_revoke())
@@ -247,6 +264,8 @@ def consent_log(path, use_password, limit, app_id, verify, as_json):
                 "verified": log_report["verified"],
                 "unverified": log_report["unverified"],
                 "pruned": log_report["pruned"],
+                "unsigned": log_report["unsigned"],
+                "unsigned_events": log_report["unsigned_events"],
                 "pending_denials": log_report["pending_denials"],
                 "unknown_token_denials": log_report["unknown_token_denials"],
                 "missing": log_report["missing"],
@@ -300,12 +319,19 @@ def consent_log(path, use_password, limit, app_id, verify, as_json):
                     f"[yellow]{report['pruned']} log lines point at chain entries removed by "
                     "chain pruning; they can no longer be checked.[/yellow]"
                 )
+            if report["unsigned"]:
+                console.print(
+                    f"[yellow]{report['unsigned']} log lines (revokes or refusals) were "
+                    "written while the soul had no private key, so they were never "
+                    "signed. They are not counted as edits.[/yellow]"
+                )
             folded = report["pending_denials"] + report["unknown_token_denials"]
             if folded:
                 console.print(
                     f"[dim]{report['pending_denials']} repeated denials are waiting to be folded "
                     f"into the next log line; {report['unknown_token_denials']} requests used an "
-                    "unknown token (counted, not logged).[/dim]"
+                    "unknown token (counted, not logged). These counters are not "
+                    "signed.[/dim]"
                 )
             if report["missing"]:
                 console.print(

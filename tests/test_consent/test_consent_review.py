@@ -57,12 +57,12 @@ async def test_folded_denials_are_counted_on_the_next_line():
     session = soul.consent.session(token)
     start = consent_pass.issued_at
     for minutes in (1, 2, 3):
-        await _refused(
-            session.recall("x", domain="finance", now=start + timedelta(minutes=minutes))
-        )
+        soul.consent._clock = lambda m=minutes: start + timedelta(minutes=m)
+        await _refused(session.recall("x", domain="finance"))
     assert len(soul.consent.events(app_id="fit")) == 2  # grant + first denial
 
-    await _refused(session.recall("x", domain="finance", now=start + timedelta(hours=2)))
+    soul.consent._clock = lambda: start + timedelta(hours=2)
+    await _refused(session.recall("x", domain="finance"))
     latest = soul.consent.events(limit=1)[0]
     assert (latest.kind, latest.count) == ("denied", 3)
 
@@ -178,5 +178,6 @@ async def test_long_ended_passes_are_pruned_on_next_grant():
     soul = await _soul()
     old, _ = soul.consent.grant("old", ["health"], duration="1h")
     later = old.expires_at + timedelta(days=91)
-    soul.consent.grant("new", ["health"], duration="1h", now=later)
+    soul.consent._clock = lambda: later
+    soul.consent.grant("new", ["health"], duration="1h")
     assert soul.consent.get(old.id) is None

@@ -12,11 +12,19 @@
 #   reuses DomainIsolationMiddleware. App writes are tagged provenance=AGENT
 #   with source "app:<id>", social writes are refused, and a write that can't
 #   be audited is purged (chain-recorded) on any error.
+# Updated: 2026-12-20 (#326 second review) — No public ``now`` argument: the
+#   clock is a private hook on ConsentManager (``_clock``), so a caller can't
+#   read with an expired pass, dodge the denial fold, or back-date a revoke
+#   and break verify_chain(). reseal_revocations() signs a fresh
+#   consent.revoke for any revoked pass whose signed revoke was removed by
+#   chain pruning (run before every save), so editing the file can't
+#   un-revoke it. passes()/status() report a pass as revoked when the signed
+#   chain says so, even if ``revoked_at`` was edited out of the file.
 
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 
@@ -94,6 +102,12 @@ class ConsentManager:
     def __init__(self, soul: Soul, registry: ConsentRegistry | None = None) -> None:
         self._soul = soul
         self.registry = registry or ConsentRegistry()
+        #: Private clock. Tests replace it; callers can't pass a time in, so
+        #: nobody can pick the clock an expiry or revoke is checked against.
+        self._clock: Callable[[], datetime] = utc_now
+
+    def _now(self) -> datetime:
+        return as_utc(self._clock())
 
     # ---------- Owner API ----------
 
@@ -106,7 +120,6 @@ class ConsentManager:
         expires_at: datetime | None = None,
         access: ConsentAccess = "read",
         note: str = "",
-        now: datetime | None = None,
     ) -> tuple[ConsentPass, str]:
         """Let ``app_id`` use ``domains`` until the pass expires or is revoked.
 
@@ -137,7 +150,7 @@ class ConsentManager:
                 "consent pass. Load it with its keys to grant access."
             )
 
-        issued_at = as_utc(now or utc_now())
+        issued_at = self._now()
         expiry = issued_at + duration if duration is not None else as_utc(expires_at)
         if expiry <= issued_at:
             raise ConsentError("The pass must expire in the future.")
@@ -175,14 +188,20 @@ class ConsentManager:
         self.registry.add(consent_pass)
         return consent_pass, token
 
-    def revoke(self, pass_id: str, *, reason: str = "", now: datetime | None = None) -> ConsentPass:
-        """Revoke a pass now. Works without the private key (then unsigned)."""
+    def revoke(self, pass_id: str, *, reason: str = "") -> ConsentPass:
+        """Revoke a pass now. Works without the private key (then unsigned).
+
+        Takes effect immediately in this process, and in any process that
+        loads the soul after it is saved. A process that already had the soul
+        loaded keeps its own copy and doesn't see the revoke (one writer at a
+        time; see docs/consent-passes.md, Limits).
+        """
         consent_pass = self.registry.get(pass_id)
         if consent_pass is None:
             raise ConsentError(f"No consent pass with id {pass_id!r}.")
         if consent_pass.revoked_at is not None:
             return consent_pass
-        at = as_utc(now or utc_now())
+        at = self._now()
         consent_pass.revoked_at = at
         consent_pass.revoke_reason = (reason or "").strip()
         self._record(
@@ -208,8 +227,32 @@ class ConsentManager:
     def passes(
         self, *, include_inactive: bool = False, app_id: str | None = None
     ) -> list[ConsentPass]:
-        """Issued passes, newest first. Only active ones unless ``include_inactive``."""
-        return self.registry.passes(include_inactive=include_inactive, app_id=app_id)
+        """Issued passes, newest first. Only active ones unless ``include_inactive``.
+
+        "Active" uses :meth:`status`, so a pass revoked on the signed chain
+        is never listed as active, even if ``revoked_at`` was edited out.
+        """
+        now = self._now()
+        result = self.registry.passes(include_inactive=True, app_id=app_id, now=now)
+        if include_inactive:
+            return result
+        return [p for p in result if self.status(p, now) == "active"]
+
+    def status(self, consent_pass: ConsentPass, now: datetime | None = None) -> str:
+        """``active``, ``expired`` or ``revoked``, trusting the signed chain.
+
+        ``now`` only affects this read-only report; enforcement always uses
+        the manager's own clock.
+        """
+        if self.is_revoked(consent_pass):
+            return "revoked"
+        return consent_pass.status(now or self._now())
+
+    def public_view(self, consent_pass: ConsentPass) -> dict:
+        """:meth:`ConsentPass.public_view` with :meth:`status` as the status."""
+        view = consent_pass.public_view(self._now())
+        view["status"] = self.status(consent_pass)
+        return view
 
     def events(self, *, limit: int | None = None, app_id: str | None = None) -> list[ConsentEvent]:
         """The consent access log, newest first."""
@@ -239,6 +282,42 @@ class ConsentManager:
 
     def is_revoked(self, consent_pass: ConsentPass) -> bool:
         return self.registry.logged_revocation(consent_pass) or self.chain_revoked(consent_pass)
+
+    def reseal_revocations(self) -> list[str]:
+        """Sign a fresh ``consent.revoke`` for revoked passes the chain no longer shows.
+
+        Chain pruning (``trust_chain_max_entries``) can remove a pass's signed
+        ``consent.revoke`` entry. After that, only the editable consent file
+        says the pass is revoked. This re-signs a revoke for every pass still
+        on file that the file or log marks as revoked but the chain doesn't,
+        so editing the file can't un-revoke it. Runs before every save, and
+        also turns an unsigned revoke (made without the private key) into a
+        signed one once the soul is loaded with its key.
+
+        Returns the ids of the passes that were resealed. Does nothing
+        without the private key.
+        """
+        if not self._soul.can_sign:
+            return []
+        resealed: list[str] = []
+        for consent_pass in self.registry.passes(include_inactive=True):
+            if not self.registry.logged_revocation(consent_pass):
+                continue
+            if self.chain_revoked(consent_pass):
+                continue
+            self._record(
+                ConsentEvent(
+                    kind="revoke",
+                    at=self._now(),
+                    pass_id=consent_pass.id,
+                    app_id=consent_pass.app_id,
+                    domains=list(consent_pass.domains),
+                    reason="resealed: the signed revoke was removed by chain pruning",
+                ),
+                require_signature=False,
+            )
+            resealed.append(consent_pass.id)
+        return resealed
 
     # ---------- Recording ----------
 
@@ -313,9 +392,9 @@ class ConsentSession:
         self._soul = manager._soul
         self._token = token
 
-    def current_pass(self, now: datetime | None = None) -> ConsentPass:
+    def current_pass(self) -> ConsentPass:
         """The valid pass behind this session, or raise ConsentDeniedError."""
-        return self._authorize(domains=None, write=False, now=now)
+        return self._authorize(domains=None, write=False)
 
     def _deny(
         self,
@@ -355,9 +434,8 @@ class ConsentSession:
         *,
         domains: list[str] | None,
         write: bool,
-        now: datetime | None,
     ) -> ConsentPass:
-        at = as_utc(now or utc_now())
+        at = self._manager._now()
         consent_pass = self._manager.registry.find_by_token(self._token)
         if consent_pass is None:
             raise self._deny("unknown_token", None, domains=domains, at=at)
@@ -405,16 +483,17 @@ class ConsentSession:
         *,
         limit: int = 10,
         domain: str | None = None,
-        now: datetime | None = None,
     ) -> list[MemoryEntry]:
         """Recall memories from the pass's domains (or one of them).
 
         PRIVATE memories are never returned. Each call is signed onto the
         trust chain as ``consent.read`` with the ids of what was returned.
+        Like any change to the soul, that entry is only kept on disk once the
+        host saves the soul.
         """
         limit = max(1, min(MAX_RECALL_LIMIT, int(limit)))
         requested = [domain] if domain is not None else []
-        consent_pass = self._authorize(domains=requested, write=False, now=now)
+        consent_pass = self._authorize(domains=requested, write=False)
 
         sandbox = DomainIsolationMiddleware(self._soul, allowed_domains=consent_pass.domains)
         results = await sandbox.recall(
@@ -426,11 +505,11 @@ class ConsentSession:
         )
 
         # A revoke or expiry that landed while recall was awaiting still wins.
-        self._authorize(domains=requested, write=False, now=now)
+        self._authorize(domains=requested, write=False)
         self._manager._record(
             ConsentEvent(
                 kind="read",
-                at=as_utc(now or utc_now()),
+                at=self._manager._now(),
                 pass_id=consent_pass.id,
                 app_id=consent_pass.app_id,
                 domains=requested or list(consent_pass.domains),
@@ -450,7 +529,6 @@ class ConsentSession:
         type: MemoryType = MemoryType.SEMANTIC,
         importance: int = 5,
         emotion: str | None = None,
-        now: datetime | None = None,
     ) -> str:
         """Store a memory in one of the pass's domains (needs ``read_write``).
 
@@ -466,7 +544,7 @@ class ConsentSession:
             )
         current = self._manager.registry.find_by_token(self._token)
         target = domain if domain is not None else (current.domains[0] if current else "")
-        consent_pass = self._authorize(domains=[target], write=True, now=now)
+        consent_pass = self._authorize(domains=[target], write=True)
         memory_id = await self._soul.remember(
             content,
             type=type,
@@ -480,11 +558,11 @@ class ConsentSession:
             if entry is not None:
                 entry.source = _actor(consent_pass.app_id)
             # Re-check: a revoke that landed during the write still wins.
-            self._authorize(domains=[target], write=True, now=now)
+            self._authorize(domains=[target], write=True)
             self._manager._record(
                 ConsentEvent(
                     kind="write",
-                    at=as_utc(now or utc_now()),
+                    at=self._manager._now(),
                     pass_id=consent_pass.id,
                     app_id=consent_pass.app_id,
                     domains=[target],

@@ -2014,11 +2014,11 @@ Lists active passes; `--all` adds expired and revoked ones, `--app` filters. Tok
 
 ### `soul consent revoke <path> <pass_id>`
 
-Revokes a pass; the app's next request is refused. `--reason` is kept in the log.
+Revokes a pass. Every process that loads the soul afterwards refuses it. A process that already has the soul loaded (a running server, another script) keeps serving the pass until it reloads, and its next save writes the pass back as active, so keep one writer per soul at a time. `--reason` is kept in the log.
 
 ### `soul consent log`
 
-Prints grants, reads, writes, revokes and refusals, newest first (`--limit`, `--app`). `--verify` checks every line against the trust chain in both directions and exits 1 if the chain is invalid, a line was edited, or a signed entry is missing from the log.
+Prints grants, reads, writes, revokes and refusals, newest first (`--limit`, `--app`). `--verify` checks every line against the trust chain in both directions and exits 1 if the chain is invalid, a line was edited, or a signed entry is missing from the log. Revokes and refusals written while the soul had no private key are listed as unsigned and don't fail the check.
 
 ---
 

@@ -11,6 +11,10 @@
 #   denials for the same pass and reason are folded (rate-limited). Passes
 #   that ended long ago are pruned. Unknown-token refusals are only counted
 #   and never create the consent file on their own.
+# Updated: 2026-12-20 (#326 second review) — The log cap applies per pass, so
+#   one busy app can't rotate another app's lines out. verify() reports lines
+#   that were never signed (a revoke or denial on a keyless soul) as
+#   ``unsigned`` instead of ``unverified``, so they don't look like edits.
 
 from __future__ import annotations
 
@@ -27,7 +31,8 @@ from .models import ConsentEvent, ConsentPass, TrimRecord, as_utc, hash_token
 
 logger = logging.getLogger(__name__)
 
-#: Newest read/write/denied lines kept in the readable log. Grant and revoke
+#: Newest read/write/denied lines kept in the readable log *per pass*, so one
+#: app's traffic never pushes out another app's history. Grant and revoke
 #: lines for passes still on file are always kept.
 MAX_EVENTS = 1000
 
@@ -44,6 +49,11 @@ PASS_RETENTION = timedelta(days=90)
 _FORMAT_VERSION = 2
 _LIFECYCLE = ("grant", "revoke")
 
+#: Kinds that are legitimately written without a signature when the soul has
+#: no private key (revoke works keyless; refusals are best-effort signed).
+#: Grants, reads and writes are always signed, so an unsigned one is an edit.
+_MAY_BE_UNSIGNED = ("revoke", "denied")
+
 
 class ConsentRegistry:
     """All consent passes a soul has issued, plus the consent access log."""
@@ -52,10 +62,13 @@ class ConsentRegistry:
         self._passes: dict[str, ConsentPass] = {}
         self._events: list[ConsentEvent] = []
         self._trims: list[TrimRecord] = []
+        #: Per-pass cap on read/write/denied lines (see MAX_EVENTS).
         self.max_events = max_events
         #: Requests refused because their token matched no pass (not logged).
+        #: Informational only: not signed, so it isn't covered by verify().
         self.unknown_token_denials = 0
         #: Denials folded into a later line, keyed "pass_id|reason".
+        #: Informational only, like unknown_token_denials.
         self._pending_denials: dict[str, int] = {}
 
     # ---------- Passes ----------
@@ -164,18 +177,26 @@ class ConsentRegistry:
     # ---------- Trimming ----------
 
     def overflow(self) -> list[ConsentEvent]:
-        """Lines to drop, oldest first, once the log is past the cap plus slack.
+        """Lines to drop, oldest first, once a pass is past the cap plus slack.
 
-        Grant and revoke lines for passes still on file are never dropped.
+        The cap is per pass: each pass keeps its own newest ``max_events``
+        read/write/denied lines, so one app's traffic can't push out another
+        app's history. Grant and revoke lines for passes still on file are
+        never dropped.
         """
         if self.max_events <= 0:
             return []
-        trimmable = [
-            e for e in self._events if not (e.kind in _LIFECYCLE and e.pass_id in self._passes)
-        ]
-        if len(trimmable) <= int(self.max_events * (1 + TRIM_SLACK)):
-            return []
-        return trimmable[: len(trimmable) - self.max_events]
+        by_pass: dict[str | None, list[ConsentEvent]] = {}
+        for e in self._events:
+            if e.kind in _LIFECYCLE and e.pass_id in self._passes:
+                continue
+            by_pass.setdefault(e.pass_id, []).append(e)
+        limit = int(self.max_events * (1 + TRIM_SLACK))
+        drop: set[int] = set()
+        for lines in by_pass.values():
+            if len(lines) > limit:
+                drop.update(id(e) for e in lines[: len(lines) - self.max_events])
+        return [e for e in self._events if id(e) in drop]
 
     def apply_trim(self, dropped: list[ConsentEvent], record: TrimRecord) -> None:
         ids = {id(e) for e in dropped}
@@ -189,8 +210,10 @@ class ConsentRegistry:
 
         - Each log line must match the ``consent.<kind>`` chain entry at its
           ``chain_seq``. Lines whose entry was removed by chain pruning are
-          counted as *pruned*; anything else that doesn't match is
-          *unverified* (edited, or never signed).
+          counted as *pruned*. A revoke or denial with no ``chain_seq`` is
+          *unsigned* (written by a soul loaded without its private key);
+          it is reported but doesn't fail the check. Anything else that
+          doesn't match is *unverified* (edited).
         - Each signed ``consent.*`` chain entry must be backed by a log line
           or listed in a signed trim record. Anything else is *missing*
           (a line was deleted or edited).
@@ -202,6 +225,8 @@ class ConsentRegistry:
 
         def check(item: Any, action: str) -> str:
             if item.chain_seq is None:
+                if getattr(item, "kind", None) in _MAY_BE_UNSIGNED:
+                    return "unsigned"
                 return "unverified"
             entry = by_seq.get(item.chain_seq)
             if entry is None:
@@ -219,13 +244,16 @@ class ConsentRegistry:
                 accounted.add(trim.chain_seq)
                 accounted.update(trim.seqs)
 
-        counts = {"verified": 0, "unverified": 0, "pruned": 0}
+        counts = {"verified": 0, "unverified": 0, "pruned": 0, "unsigned": 0}
         unverified: list[dict[str, Any]] = []
+        unsigned: list[dict[str, Any]] = []
         for event in self._events:
             state = check(event, f"consent.{event.kind}")
             counts[state] += 1
             if state == "unverified":
                 unverified.append(event.public_view())
+            elif state == "unsigned":
+                unsigned.append(event.public_view())
             elif state == "verified":
                 accounted.add(event.chain_seq)
 
@@ -244,7 +272,9 @@ class ConsentRegistry:
             "verified": counts["verified"],
             "unverified": counts["unverified"],
             "pruned": counts["pruned"],
+            "unsigned": counts["unsigned"],
             "unverified_events": unverified,
+            "unsigned_events": unsigned,
             "missing": len(missing),
             "missing_entries": missing,
             "trims": len(self._trims),

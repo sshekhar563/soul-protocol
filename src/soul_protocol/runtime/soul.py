@@ -13,6 +13,8 @@
 #   members: ``consent`` (a ConsentManager: grant, revoke, session, passes,
 #   events, verify) and ``can_sign``. The registry is persisted as
 #   consent/consent.json; awaken() restores it, save/save_local/export write it.
+# Updated: 2026-12-20 (#326 second review) — save paths call
+#   consent.reseal_revocations() before writing the trust chain.
 # Updated: 2026-08-08 (#292) — Entity-derived skills now tagged with
 #   SkillSource.ENTITY so they are excluded from public_profile() and A2A cards.
 #   observe() entity extraction path passes source=SkillSource.ENTITY to Skill().
@@ -3368,6 +3370,9 @@ class Soul:
         MemoryManager's own to_dict(). Keeps storage backends free of
         knowledge about trust chains.
         """
+        # Re-sign any consent revoke that chain pruning removed, before the
+        # chain is written, so the saved file can't be edited to un-revoke.
+        self._consent.reseal_revocations()
         memory_data = self._memory.to_dict()
         memory_data["trust_chain"] = self._trust_chain_manager.to_dict()
         memory_data["keys"] = self._keystore.to_archive_files(include_private=include_keys)
@@ -3423,6 +3428,7 @@ class Soul:
         from .storage.file import write_bytes_atomic
 
         try:
+            self._consent.reseal_revocations()  # see _build_storage_memory_data
             memory_data = self._memory.to_dict()
             trust_chain_data = self._trust_chain_manager.to_dict()
             key_files = self._keystore.to_archive_files(include_private=include_keys)

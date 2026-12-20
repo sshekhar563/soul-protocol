@@ -174,8 +174,11 @@ class ConsentError(SoulProtocolError):
 class ConsentDeniedError(ConsentError):
     """Raised when an app's request is refused under its consent pass.
 
-    The refusal is already recorded as a ``consent.denied`` event before
-    this is raised. ``reason`` is a short machine-friendly string such as
+    A refusal tied to a known pass is recorded as a ``consent.denied``
+    event before this is raised, except when it is folded into a later
+    line (repeats of the same pass and reason within an hour are counted
+    and logged together). Refusals for an unknown token are only counted,
+    never logged. ``reason`` is a short machine-friendly string such as
     ``"expired"``, ``"revoked"``, ``"unknown_token"``, ``"domain_not_allowed"``,
     ``"write_not_allowed"``, or ``"audit_unavailable"``.
     """

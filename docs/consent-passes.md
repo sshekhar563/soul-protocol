@@ -22,7 +22,7 @@ memories = await session.recall("injuries")            # health memories only
 await session.recall("salary", domain="finance")       # raises ConsentDeniedError: domain_not_allowed
 ```
 
-After 7 days, or after `soul consent revoke .soul/ cp_...`, every call raises `ConsentDeniedError` with reason `expired` or `revoked`.
+After 7 days, every call raises `ConsentDeniedError` with reason `expired`. `soul consent revoke .soul/ cp_...` makes every call raise it with reason `revoked` in each process that loads the soul after the revoke. A process that already had the soul loaded (a running server, another script) doesn't see it: it keeps serving the pass, and its next save writes the pass back as active. Restart or reload that process, and keep one writer per soul at a time. See [Limits](#limits).
 
 To see what happened:
 
@@ -32,12 +32,12 @@ soul consent log .soul/ --verify
 
 ## What a pass checks
 
-The pass is checked again on every call (and once more after the call finishes), so a revoke or expiry takes effect on the app's next request. A request is refused when:
+The pass is checked again on every call (and once more after the call finishes), so an expiry, or a revoke made in the same process, takes effect on the app's next request. A request is refused when:
 
 | Reason | Meaning |
 |---|---|
 | `unknown_token` | No pass has this token. |
-| `revoked` | The owner revoked the pass. Checked against the signed `consent.revoke` chain entry as well as the consent file, so editing the file does not un-revoke a pass. |
+| `revoked` | The owner revoked the pass. Checked against the signed `consent.revoke` chain entry as well as the consent file, so editing the file does not un-revoke a pass. If chain pruning removes that entry, a fresh signed revoke is written on the next save (this needs the private key). |
 | `expired` | The pass's time is up. |
 | `invalid_signature` | The pass was changed after it was signed, was issued by another soul, or was signed by a key the soul no longer uses (rotating the key invalidates outstanding passes). |
 | `domain_not_allowed` | The request named a domain that is not in the pass. |
@@ -54,19 +54,25 @@ Even inside an allowed domain:
 
 Each event is appended to the trust chain as `consent.grant`, `consent.revoke`, `consent.read`, `consent.write`, `consent.denied` or `consent.trim`. A read entry records which memory ids were returned. See [Consent actions](trust-chain.md#consent-actions) for the payloads.
 
+Like every change to a soul, these entries live in memory until the host saves the soul. A host that serves consented reads and then exits without saving loses the signed `consent.read` entries for them.
+
 The chain stores only a hash of each event. The readable details are kept in `consent/consent.json`. `soul consent log --verify` (or `soul.consent.verify()`) checks two things:
 
 - **Each log line matches the signed chain entry it points at.** An edited line no longer matches.
 - **Each signed `consent.*` entry is still in the log, or listed in a signed trim record.** A deleted line shows up as missing.
 
+A revoke or refusal made while the soul was loaded without its private key has no chain entry. `--verify` lists these as *unsigned*, separately from edited lines, and they don't make the check fail. Grants, reads and writes are always signed, so an unsigned one counts as an edit.
+
 To keep the log from being flooded:
 
 - **Unknown tokens are counted, not logged.** Anyone can send a random token, so these requests never touch the chain or the log, and never create a consent file on their own.
 - **Repeated refusals are folded.** For a given pass and reason, one line is logged (and signed) per hour; the line's `count` says how many refusals it stands for. A revoked or expired token hammered 1,000 times adds one line.
-- **Grant and revoke lines are never trimmed.** When reads, writes and refusals pass 1,000 lines, the oldest are dropped in a batch, and a signed `consent.trim` entry lists exactly which ones.
+- **Grant and revoke lines are never trimmed.** When one pass's reads, writes and refusals pass 1,000 lines, its oldest lines are dropped in a batch, and a signed `consent.trim` entry lists exactly which ones. The cap is per pass, so one busy app can't push another app's lines out.
 - **Long-ended passes are removed** 90 days after they expire or are revoked.
 
 If the chain itself is pruned (`trust_chain_max_entries`), log lines that point at removed entries are reported as `pruned`, not as failures.
+
+The counts of folded refusals and unknown-token requests shown by `--verify` are informational. They are not signed, so editing them is not detected.
 
 These checks make tampering visible, but they are a safety net, not a wall. The soul's private key is stored next to `consent.json` (`keys/private.key`). Anyone who can edit the soul's files can read that key and sign whatever they like. Protect the soul's folder like any other secret, and use [encryption](encryption.md) for files that leave your machine.
 
@@ -92,6 +98,7 @@ Granting a pass, and serving consented reads and writes, needs the soul's privat
 Consent passes control access through `ConsentSession`. They are advisory: they are not encryption, and they don't restrict code that holds the `Soul` object directly.
 
 - **Calls without a token are unrestricted, as before.** `soul.recall(...)` still sees everything. Passes protect the memory only when an app is given a token instead of the soul itself.
+- **A revoke reaches only processes that load the soul after it.** The consent file is read once, when the soul is loaded. If another process (a server, a script) already has the soul loaded, it keeps serving the revoked pass, and when it saves, it writes its own copy back, so the revoke is lost from `consent.json` and the chain and `log --verify` still passes. Keep one writer per soul at a time, and restart or reload other processes after a revoke. Reloading before each check and each save is planned in a follow-up.
 - **Anyone who can read the soul's files can read its memories.** Use [encryption](encryption.md) for data at rest.
 
 An opt-in strict mode, where token-less calls through MCP and the gateway are refused, is proposed as a follow-up.

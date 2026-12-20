@@ -189,11 +189,14 @@ async def test_expired_pass_is_denied():
     consent_pass, token = soul.consent.grant("fitness-app", ["health"], duration="1h")
     later = consent_pass.expires_at + timedelta(seconds=1)
 
-    error = await _denied(soul.consent.session(token).recall("knee", now=later))
+    soul.consent._clock = lambda: later
+    error = await _denied(soul.consent.session(token).recall("knee"))
 
     assert error.reason == "expired"
     assert consent_pass.status(later) == "expired"
-    assert soul.consent.passes() == [consent_pass]
+    # passes() uses the manager clock, so the expired pass is no longer active.
+    assert soul.consent.passes() == []
+    assert soul.consent.passes(include_inactive=True) == [consent_pass]
     assert soul.consent.registry.passes(now=later) == []
 
 

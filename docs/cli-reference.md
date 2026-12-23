@@ -1662,13 +1662,14 @@ Shows a panel with:
 
 ### `soul cleanup <path>`
 
-Remove duplicates, stale evaluations, orphan graph nodes, and facts about the user that older versions extracted from the agent's own words (e.g. `User is sorry` from the agent saying "I'm sorry").
+Remove duplicates, stale evaluations and orphan graph nodes. With `--misattributed`, also remove facts about the user that older versions extracted from the agent's own words (e.g. `User is sorry` from the agent saying "I'm sorry"); a plain cleanup leaves them alone. Run `soul health` to see how many there are.
 
 ```bash
 soul cleanup .soul/ --dry-run          # preview without changes
 soul cleanup .soul/ --auto             # apply all cleanups
 soul cleanup .soul/ --no-dedup         # skip duplicate removal
 soul cleanup .soul/ --low-importance 2 # remove memories with importance ≤ 2
+soul cleanup .soul/ --misattributed    # also preview facts taken from the agent's words
 ```
 
 | Option | Description |
@@ -1679,7 +1680,7 @@ soul cleanup .soul/ --low-importance 2 # remove memories with importance ≤ 2
 | `--stale-evals / --no-stale-evals` | Toggle stale evaluation procedural cleanup (default: on) |
 | `--orphan-nodes / --no-orphan-nodes` | Toggle orphan graph node cleanup (default: on) |
 | `--low-importance N` | Remove memories with importance ≤ N (default: 0 = skip) |
-| `--misattributed / --no-misattributed` | Toggle removal of user-facts taken from agent turns (default: on) |
+| `--misattributed / --no-misattributed` | Also remove facts about the user that older versions took from the agent's own words (default: off). The preview lists each fact, and `--apply` writes a backup first |
 
 ### `soul repair <path>`
 

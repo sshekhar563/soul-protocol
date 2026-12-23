@@ -202,3 +202,41 @@ class TestForgetBackup:
         bak = soul_path.with_suffix(".soul.bak")
         assert bak.exists()
         assert bak.read_bytes() == pre_bytes
+
+
+class TestBackupSoulPathDirectory:
+    """backup_soul_path() on unpacked soul directories (PR #334 review)."""
+
+    def test_failed_copy_keeps_previous_backup(self, tmp_path, monkeypatch):
+        import shutil
+
+        import pytest
+
+        from soul_protocol.runtime.backup import backup_soul_path
+
+        soul_dir = tmp_path / "soul"
+        soul_dir.mkdir()
+        (soul_dir / "soul.json").write_text("v1")
+        assert backup_soul_path(soul_dir) == tmp_path / "soul.bak"
+
+        (soul_dir / "soul.json").write_text("v2")
+
+        def full_disk(*args, **kwargs):
+            raise OSError("No space left on device")
+
+        monkeypatch.setattr(shutil, "copytree", full_disk)
+        with pytest.raises(OSError):
+            backup_soul_path(soul_dir)
+        assert (tmp_path / "soul.bak" / "soul.json").read_text() == "v1"
+        assert not (tmp_path / "soul.bak.tmp").exists()
+
+    def test_replaces_a_file_named_like_the_backup(self, tmp_path):
+        from soul_protocol.runtime.backup import backup_soul_path
+
+        soul_dir = tmp_path / "soul"
+        soul_dir.mkdir()
+        (soul_dir / "soul.json").write_text("v1")
+        (tmp_path / "soul.bak").write_text("stray file")
+
+        bak = backup_soul_path(soul_dir)
+        assert (bak / "soul.json").read_text() == "v1"

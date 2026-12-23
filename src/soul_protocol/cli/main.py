@@ -3555,6 +3555,12 @@ def health_cmd(path):
                 f"  [yellow]⚠ {report.orphan_node_count} orphan graph nodes (not in any memory)[/]"
             )
             issues_found += 1
+        if report.misattributed_count:
+            lines.append(
+                f"  [yellow]⚠ {report.misattributed_count} facts about the user taken from the "
+                "agent's own words (remove with: soul cleanup --misattributed)[/]"
+            )
+            issues_found += 1
         for issue in report.bond_issues:
             lines.append(f"  [red]✗ {issue}[/]")
             issues_found += 1

@@ -260,6 +260,12 @@ def find_misattributed_facts(
     Facts stamped with a non-user speaker are flagged; facts stamped
     ``speaker=user`` by the new pipeline are trusted.
 
+    This assumes the stored history is complete. If the user's own "I love
+    Python" turn is gone (pruned, forgotten) and the agent said the same
+    sentence in a surviving episode, the fact is flagged even though the
+    user said it. That's why cleanup is opt-in, previews every fact and
+    writes a backup first.
+
     Cost is linear: each episode is pattern-matched once into a set of fact
     keys, and each fact is a single set lookup.
     """

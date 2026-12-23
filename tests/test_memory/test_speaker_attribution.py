@@ -565,3 +565,70 @@ def test_find_misattributed_scales_linearly():
     flagged = find_misattributed_facts(facts, episodes)
     assert time.perf_counter() - start < 3.0
     assert flagged == []
+
+
+# ---------------------------------------------------------------------------
+# PR #334 third review
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("user_input", "expected"),
+    [
+        ("I'm a back end developer", "User is back end developer"),
+        ("I'm a happy customer of Acme", "User is happy customer of Acme"),
+        ("I'm a busy parent of three", "User is busy parent of three"),
+        ("I'm a mad scientist at CERN", "User is mad scientist at CERN"),
+    ],
+)
+def test_article_noun_phrases_are_not_moods(manager, user_input, expected):
+    """'I'm a <mood word> <noun>' is a role, not a passing mood."""
+    facts = manager.extract_facts(Interaction(user_input=user_input, agent_output=""))
+    assert expected in _user_facts(facts)
+
+
+@pytest.mark.parametrize("user_input", ["I'm a bit tired", "I'm a little lost today"])
+def test_a_bit_and_a_little_are_still_moods(manager, user_input):
+    facts = manager.extract_facts(Interaction(user_input=user_input, agent_output=""))
+    assert not any(f.startswith("User is ") for f in _user_facts(facts)), _user_facts(facts)
+
+
+def test_fact_the_user_also_said_elsewhere_is_not_flagged():
+    """Pins ``from_agent - from_user``: the agent repeating a sentence the user
+    said in another episode doesn't make the fact agent-made."""
+    episodes = [
+        MemoryEntry(type=MemoryType.EPISODIC, content="User: I love Python\nAgent: Nice!"),
+        MemoryEntry(
+            type=MemoryType.EPISODIC, content="User: what do I like?\nAgent: I love Python"
+        ),
+    ]
+    facts = [MemoryEntry(type=MemoryType.SEMANTIC, content="User prefers Python")]
+    assert find_misattributed_facts(facts, episodes) == []
+    # Without the user's episode, the agent's line alone does flag it.
+    assert len(find_misattributed_facts(facts, episodes[1:])) == 1
+
+
+class _SpeakerLabellingLLM:
+    """Says the fact came from the agent, though its words are in both turns."""
+
+    async def think(self, prompt: str) -> str:
+        if "[TASK:extract_facts]" in prompt:
+            return json.dumps(
+                [{"content": "User is always angry", "importance": 7, "speaker": "agent"}]
+            )
+        if "[TASK:extract_entities]" in prompt:
+            return "[]"
+        raise RuntimeError("use heuristic fallback")
+
+
+async def test_llm_speaker_label_is_honoured():
+    """Pins the ``speaker`` field in cognitive/engine.py: the wording is in the
+    user's turn too, so only the declared speaker can drop this fact."""
+    soul = await Soul.birth(name="Aria", engine=_SpeakerLabellingLLM())
+    await soul.observe(
+        Interaction(
+            user_input="Traffic today! I'm always angry about it",
+            agent_output="Ha, I'm always angry about traffic too.",
+        )
+    )
+    assert "User is always angry" not in [f.content for f in soul.memory.semantic_facts()]

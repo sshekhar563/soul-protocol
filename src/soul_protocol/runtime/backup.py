@@ -3,7 +3,9 @@
 #   writes in cleanup/forget/etc., so a single "soul cleanup --auto" can't
 #   silently wipe memory with no undo. Fixes #148.
 # Updated: 2026-12-20 (#334 review) — backup_soul_path() also covers unpacked
-#   soul directories, so cleanup writes a backup in every load mode.
+#   soul directories, so cleanup writes a backup in every load mode. The new
+#   copy is made under a temp name and swapped in, so a failed copy keeps the
+#   previous backup, and a file named <dir>.bak is replaced too.
 
 from __future__ import annotations
 
@@ -47,7 +49,22 @@ def backup_soul_path(path: str | Path) -> Path | None:
     if not src.is_dir():
         return backup_soul_file(src)
     bak = src.with_name(src.name + ".bak")
-    if bak.exists():
-        shutil.rmtree(bak)
-    shutil.copytree(src, bak)
+    # Copy to a temporary name first, so the previous backup survives until
+    # the new copy is complete (a full disk mid-copy leaves the old one).
+    tmp = src.with_name(src.name + ".bak.tmp")
+    _remove(tmp)
+    try:
+        shutil.copytree(src, tmp)
+    except BaseException:
+        _remove(tmp)
+        raise
+    _remove(bak)  # a file or a directory named <dir>.bak
+    tmp.rename(bak)
     return bak
+
+
+def _remove(path: Path) -> None:
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    elif path.exists() or path.is_symlink():
+        path.unlink()

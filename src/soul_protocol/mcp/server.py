@@ -300,7 +300,7 @@ async def _scan_soul_dir(directory: str) -> list[tuple[Soul, str, str]]:
         return entries
 
     for item in sorted(d.iterdir()):
-        if item.name.endswith(".bak"):
+        if item.name.endswith((".bak", ".bak.tmp")):
             # Cleanup backups (<soul>.bak/) are copies, not extra souls.
             continue
         try:

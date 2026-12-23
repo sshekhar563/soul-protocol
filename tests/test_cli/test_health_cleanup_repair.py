@@ -472,3 +472,11 @@ class TestCleanupMisattributed:
         assert result.exit_code == 0, result.output
         assert "Remove 13 facts" in result.output
         assert "...and 3 more" in result.output
+
+    def test_health_shows_misattributed_count(self, tmp_path):
+        path = _legacy_soul_file(tmp_path, n_bad_facts=2)
+        result = CliRunner().invoke(cli, ["health", path])
+        assert result.exit_code == 0, result.output
+        assert "2 facts about the user taken from the" in result.output
+        assert "soul cleanup --misattributed" in result.output
+        assert "No critical issues" not in result.output

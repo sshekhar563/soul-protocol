@@ -379,9 +379,25 @@ _STATE_MODIFIERS: frozenset[str] = frozenset(
 )  # fmt: skip
 
 
-def _is_transient_state(captured: str) -> bool:
-    """True when an "I'm <captured>" phrase is a passing mood, not a trait."""
+# "I'm a …" / "I'm an …": the "User is {0}" pattern consumes the article
+# before the capture, so this is checked against the whole match.
+_ARTICLE_AFTER_IM_RE = re.compile(r"\bi(?:'m| am) an? ", re.IGNORECASE)
+
+# After "I'm a", these still introduce a mood ("I'm a bit tired").
+_ARTICLE_STATE_WORDS: frozenset[str] = frozenset({"bit", "little"})
+
+
+def _is_transient_state(captured: str, *, had_article: bool = False) -> bool:
+    """True when an "I'm <captured>" phrase is a passing mood, not a trait.
+
+    ``had_article`` means the match was "I'm a/an <captured>". That is a noun
+    phrase ("I'm a back end developer", "I'm a happy customer of Acme"), so
+    it is kept even when its first word is also a mood word, except for
+    "I'm a bit …" / "I'm a little …", which still describe a mood.
+    """
     words = captured.lower().split()
+    if had_article and words and words[0] not in _ARTICLE_STATE_WORDS:
+        return False
     i = 0
     while i < len(words) and words[i] in _STATE_MODIFIERS:
         i += 1
@@ -2127,7 +2143,8 @@ class MemoryManager:
                 if not all(groups):
                     continue
                 if skip_transient and template == "User is {0}":
-                    if _is_transient_state(groups[0]):
+                    had_article = bool(_ARTICLE_AFTER_IM_RE.match(match.group(0)))
+                    if _is_transient_state(groups[0], had_article=had_article):
                         continue
                 results.append((template.format(*groups), importance))
         return results

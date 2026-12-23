@@ -15,6 +15,8 @@
 #   one busy app can't rotate another app's lines out. verify() reports lines
 #   that were never signed (a revoke or denial on a keyless soul) as
 #   ``unsigned`` instead of ``unverified``, so they don't look like edits.
+# Updated: 2026-12-23 (#326 third review) — drop_stale_reseals() replaces a
+#   reseal line whose chain entry was pruned, so reseals don't pile up.
 
 from __future__ import annotations
 
@@ -140,6 +142,27 @@ class ConsentRegistry:
             and (kind is None or e.kind == kind)
         ]
         return result[:limit] if limit is not None and limit >= 0 else result
+
+    def drop_stale_reseals(self, pass_id: str, live_seqs: set[int]) -> int:
+        """Remove this pass's earlier reseal lines whose chain entry is gone.
+
+        A reseal line (reason starting with ``"resealed"``) that points at a
+        pruned chain entry proves nothing any more, and a fresh reseal is
+        about to replace it. The original revoke line is never touched.
+        Returns how many lines were removed.
+        """
+        before = len(self._events)
+        self._events = [
+            e
+            for e in self._events
+            if not (
+                e.kind == "revoke"
+                and e.pass_id == pass_id
+                and e.reason.startswith("resealed")
+                and e.chain_seq not in live_seqs
+            )
+        ]
+        return before - len(self._events)
 
     def logged_revocation(self, consent_pass: ConsentPass) -> bool:
         """True if the pass is marked revoked or the log holds a revoke for it."""

@@ -15,6 +15,9 @@
 #   consent/consent.json; awaken() restores it, save/save_local/export write it.
 # Updated: 2026-12-20 (#326 second review) — save paths call
 #   consent.reseal_revocations() before writing the trust chain.
+# Updated: 2026-12-23 (#326 third review) — awaken() calls
+#   consent.restore_chain_revocations() so an edited consent file can't
+#   un-revoke a pass whose signed revoke is still on the chain.
 # Updated: 2026-08-08 (#292) — Entity-derived skills now tagged with
 #   SkillSource.ENTITY so they are excluded from public_profile() and A2A cards.
 #   observe() entity extraction path passes source=SkillSource.ENTITY to Skill().
@@ -1204,6 +1207,9 @@ class Soul:
         # depends on memory state runs on the final manager.
         soul._restore_trust_chain(memory_data)
         soul._consent = ConsentManager(soul, ConsentRegistry.from_dict(memory_data.get("consent")))
+        # A revoke still on the signed chain wins over a consent file that was
+        # edited to show the pass as active.
+        soul._consent.restore_chain_revocations()
 
         # F4 — Wire eternal storage
         soul._eternal = eternal

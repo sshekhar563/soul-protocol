@@ -37,7 +37,7 @@ The pass is checked again on every call (and once more after the call finishes),
 | Reason | Meaning |
 |---|---|
 | `unknown_token` | No pass has this token. |
-| `revoked` | The owner revoked the pass. Checked against the signed `consent.revoke` chain entry as well as the consent file, so editing the file does not un-revoke a pass. If chain pruning removes that entry, a fresh signed revoke is written on the next save (this needs the private key). |
+| `revoked` | The owner revoked the pass. Checked against the signed `consent.revoke` chain entry as well as the consent file, so editing the file does not un-revoke a pass: when the soul is loaded, a revoke still on the chain is copied back onto a pass the file shows as active. If chain pruning later removes that entry, a fresh signed revoke is written on the next save (this needs the private key). |
 | `expired` | The pass's time is up. |
 | `invalid_signature` | The pass was changed after it was signed, was issued by another soul, or was signed by a key the soul no longer uses (rotating the key invalidates outstanding passes). |
 | `domain_not_allowed` | The request named a domain that is not in the pass. |
@@ -70,7 +70,7 @@ To keep the log from being flooded:
 - **Grant and revoke lines are never trimmed.** When one pass's reads, writes and refusals pass 1,000 lines, its oldest lines are dropped in a batch, and a signed `consent.trim` entry lists exactly which ones. The cap is per pass, so one busy app can't push another app's lines out.
 - **Long-ended passes are removed** 90 days after they expire or are revoked.
 
-If the chain itself is pruned (`trust_chain_max_entries`), log lines that point at removed entries are reported as `pruned`, not as failures.
+If the chain itself is pruned (`trust_chain_max_entries`), log lines that point at removed entries are reported as `pruned`, not as failures. Revokes whose signed entry was pruned are re-signed on save, with one `resealed` line per pass. With more revoked passes on file than `trust_chain_max_entries`, those re-signed entries prune each other and only the newest stay on the chain, so keep the cap well above the number of revoked passes (they are removed 90 days after revocation).
 
 The counts of folded refusals and unknown-token requests shown by `--verify` are informational. They are not signed, so editing them is not detected.
 

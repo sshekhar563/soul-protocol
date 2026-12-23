@@ -20,6 +20,10 @@
 #   chain pruning (run before every save), so editing the file can't
 #   un-revoke it. passes()/status() report a pass as revoked when the signed
 #   chain says so, even if ``revoked_at`` was edited out of the file.
+# Updated: 2026-12-23 (#326 third review) — restore_chain_revocations() runs at
+#   load and copies a signed revoke back onto a pass the file shows as active,
+#   closing edit-then-prune. Reseal reason is "no signed revoke on the chain"
+#   (also true for keyless revokes), and each pass keeps at most one reseal line.
 
 from __future__ import annotations
 
@@ -67,6 +71,11 @@ MAX_RECALL_LIMIT = 100
 #: Memory types an app may write. Social memories are relationship state
 #: owned by the soul, and a consented recall would never return them.
 WRITABLE_TYPES = (MemoryType.SEMANTIC, MemoryType.EPISODIC, MemoryType.PROCEDURAL)
+
+#: Reason on the revoke line written by ConsentManager.reseal_revocations().
+#: Covers both cases: the signed revoke was pruned, or the revoke was made
+#: without the private key and never signed.
+RESEAL_REASON = "resealed: no signed revoke on the chain"
 
 #: Caps on request-supplied domain names echoed into denial lines.
 _MAX_LOGGED_DOMAINS = 20
@@ -264,8 +273,8 @@ class ConsentManager:
 
     # ---------- Checks used by sessions ----------
 
-    def chain_revoked(self, consent_pass: ConsentPass) -> bool:
-        """True if the signed chain holds a consent.revoke entry for this pass."""
+    def chain_revocation(self, consent_pass: ConsentPass) -> datetime | None:
+        """When the signed chain first revoked this pass, or None."""
         for entry in self._soul.trust_chain.entries:
             if entry.action != "consent.revoke":
                 continue
@@ -277,8 +286,45 @@ class ConsentManager:
                 domains=list(consent_pass.domains),
             )
             if entry.payload_hash == compute_payload_hash(candidate.chain_payload()):
-                return True
-        return False
+                return as_utc(entry.timestamp)
+        return None
+
+    def chain_revoked(self, consent_pass: ConsentPass) -> bool:
+        """True if the signed chain holds a consent.revoke entry for this pass."""
+        return self.chain_revocation(consent_pass) is not None
+
+    def restore_chain_revocations(self) -> list[str]:
+        """Copy signed revokes from the chain back onto passes the file shows as active.
+
+        Runs when a soul is loaded. If ``consent.json`` was edited to
+        un-revoke a pass (``revoked_at`` cleared, revoke line deleted) but the
+        chain still holds the signed ``consent.revoke``, the pass is marked
+        revoked again with the chain entry's time. From then on the file and
+        log agree, so :meth:`reseal_revocations` keeps the revoke on the chain
+        even after pruning removes the original entry.
+
+        Returns the ids of the passes that were restored.
+        """
+        restored: list[str] = []
+        for consent_pass in self.registry.passes(include_inactive=True):
+            if consent_pass.revoked_at is not None:
+                continue
+            revoked_at = self.chain_revocation(consent_pass)
+            if revoked_at is None:
+                continue
+            consent_pass.revoked_at = revoked_at
+            consent_pass.revoke_reason = (
+                consent_pass.revoke_reason or "restored from the signed trust chain"
+            )
+            restored.append(consent_pass.id)
+            logger.warning(
+                "consent.revoke_restored pass=%s app=%s soul=%s: the consent file showed "
+                "this pass as active, but the trust chain holds a signed revoke",
+                consent_pass.id,
+                consent_pass.app_id,
+                self._soul.name,
+            )
+        return restored
 
     def is_revoked(self, consent_pass: ConsentPass) -> bool:
         return self.registry.logged_revocation(consent_pass) or self.chain_revoked(consent_pass)
@@ -294,6 +340,15 @@ class ConsentManager:
         also turns an unsigned revoke (made without the private key) into a
         signed one once the soul is loaded with its key.
 
+        Each pass keeps at most one reseal line: an earlier reseal line whose
+        chain entry has itself been pruned is replaced, so repeated
+        prune-then-save rounds don't grow the log. The original revoke line
+        is always kept.
+
+        Limit: with more revoked passes on file than
+        ``trust_chain_max_entries``, the reseal entries prune each other and
+        only the newest ones stay on the chain.
+
         Returns the ids of the passes that were resealed. Does nothing
         without the private key.
         """
@@ -305,6 +360,8 @@ class ConsentManager:
                 continue
             if self.chain_revoked(consent_pass):
                 continue
+            live_seqs = {e.seq for e in self._soul.trust_chain.entries}
+            self.registry.drop_stale_reseals(consent_pass.id, live_seqs)
             self._record(
                 ConsentEvent(
                     kind="revoke",
@@ -312,7 +369,7 @@ class ConsentManager:
                     pass_id=consent_pass.id,
                     app_id=consent_pass.app_id,
                     domains=list(consent_pass.domains),
-                    reason="resealed: the signed revoke was removed by chain pruning",
+                    reason=RESEAL_REASON,
                 ),
                 require_signature=False,
             )

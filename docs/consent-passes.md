@@ -99,6 +99,7 @@ Consent passes control access through `ConsentSession`. They are advisory: they 
 
 - **Calls without a token are unrestricted, as before.** `soul.recall(...)` still sees everything. Passes protect the memory only when an app is given a token instead of the soul itself.
 - **A revoke reaches only processes that load the soul after it.** The consent file is read once, when the soul is loaded. If another process (a server, a script) already has the soul loaded, it keeps serving the revoked pass, and when it saves, it writes its own copy back, so the revoke is lost from `consent.json` and the chain and `log --verify` still passes. Keep one writer per soul at a time, and restart or reload other processes after a revoke. Reloading before each check and each save is planned in a follow-up.
+- **Rolling back the whole soul brings a revoked pass back.** The checks above catch edits to the consent file, because the revoke is also on the signed trust chain. Someone who can replace the chain as well, for example by restoring the whole soul folder from a backup taken before the revoke, can bring the pass back. Revoke it again after restoring an old backup.
 - **Anyone who can read the soul's files can read its memories.** Use [encryption](encryption.md) for data at rest.
 
 An opt-in strict mode, where token-less calls through MCP and the gateway are refused, is proposed as a follow-up.

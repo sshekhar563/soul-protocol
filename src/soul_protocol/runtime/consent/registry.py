@@ -17,6 +17,9 @@
 #   ``unsigned`` instead of ``unverified``, so they don't look like edits.
 # Updated: 2026-12-23 (#326 third review) — drop_stale_reseals() replaces a
 #   reseal line whose chain entry was pruned, so reseals don't pile up.
+# Updated: 2026-12-29 (#326 fourth review) — Reseal lines are matched on the
+#   exact RESEAL_REASON text, so an owner's own revoke reason that happens to
+#   start with "resealed" is never dropped.
 
 from __future__ import annotations
 
@@ -50,6 +53,17 @@ PASS_RETENTION = timedelta(days=90)
 
 _FORMAT_VERSION = 2
 _LIFECYCLE = ("grant", "revoke")
+
+#: Reason on the revoke line written by ConsentManager.reseal_revocations().
+#: Covers both cases: the signed revoke was pruned, or the revoke was made
+#: without the private key and never signed.
+RESEAL_REASON = "resealed: no signed revoke on the chain"
+
+#: Reasons that mark a line as a reseal (current text, plus the text an
+#: earlier build of this branch wrote), matched exactly, never by prefix.
+_RESEAL_REASONS = frozenset(
+    {RESEAL_REASON, "resealed: the signed revoke was removed by chain pruning"}
+)
 
 #: Kinds that are legitimately written without a signature when the soul has
 #: no private key (revoke works keyless; refusals are best-effort signed).
@@ -146,9 +160,10 @@ class ConsentRegistry:
     def drop_stale_reseals(self, pass_id: str, live_seqs: set[int]) -> int:
         """Remove this pass's earlier reseal lines whose chain entry is gone.
 
-        A reseal line (reason starting with ``"resealed"``) that points at a
+        A reseal line (reason exactly :data:`RESEAL_REASON`) that points at a
         pruned chain entry proves nothing any more, and a fresh reseal is
-        about to replace it. The original revoke line is never touched.
+        about to replace it. The owner's own revoke line is never touched,
+        whatever its reason says (even "resealed by owner note").
         Returns how many lines were removed.
         """
         before = len(self._events)
@@ -158,7 +173,7 @@ class ConsentRegistry:
             if not (
                 e.kind == "revoke"
                 and e.pass_id == pass_id
-                and e.reason.startswith("resealed")
+                and e.reason in _RESEAL_REASONS
                 and e.chain_seq not in live_seqs
             )
         ]

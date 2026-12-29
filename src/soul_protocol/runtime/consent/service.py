@@ -24,6 +24,9 @@
 #   load and copies a signed revoke back onto a pass the file shows as active,
 #   closing edit-then-prune. Reseal reason is "no signed revoke on the chain"
 #   (also true for keyless revokes), and each pass keeps at most one reseal line.
+# Updated: 2026-12-29 (#326 fourth review) — RESEAL_REASON lives in registry
+#   (matched exactly there); restore_chain_revocations() documents that it
+#   doesn't re-verify chain signatures, which can only ever revoke.
 
 from __future__ import annotations
 
@@ -52,7 +55,7 @@ from .models import (
     parse_duration,
     utc_now,
 )
-from .registry import ConsentRegistry
+from .registry import RESEAL_REASON, ConsentRegistry
 
 if TYPE_CHECKING:
     from ..soul import Soul
@@ -71,11 +74,6 @@ MAX_RECALL_LIMIT = 100
 #: Memory types an app may write. Social memories are relationship state
 #: owned by the soul, and a consented recall would never return them.
 WRITABLE_TYPES = (MemoryType.SEMANTIC, MemoryType.EPISODIC, MemoryType.PROCEDURAL)
-
-#: Reason on the revoke line written by ConsentManager.reseal_revocations().
-#: Covers both cases: the signed revoke was pruned, or the revoke was made
-#: without the private key and never signed.
-RESEAL_REASON = "resealed: no signed revoke on the chain"
 
 #: Caps on request-supplied domain names echoed into denial lines.
 _MAX_LOGGED_DOMAINS = 20
@@ -302,6 +300,12 @@ class ConsentManager:
         revoked again with the chain entry's time. From then on the file and
         log agree, so :meth:`reseal_revocations` keeps the revoke on the chain
         even after pruning removes the original entry.
+
+        Chain entries are matched on their payload hash only; their
+        signatures are not re-verified here (``verify_chain()`` does that).
+        That is safe because this step can only mark a pass as revoked,
+        never un-revoke one: a forged or broken ``consent.revoke`` entry can
+        at worst revoke a pass early, and ``verify_chain()`` reports it.
 
         Returns the ids of the passes that were restored.
         """
